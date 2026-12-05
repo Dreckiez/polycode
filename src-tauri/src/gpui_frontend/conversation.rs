@@ -19,6 +19,7 @@ pub(super) struct ActiveTurn {
     output: Vec<LiveItem>,
     approvals: Vec<(Value, String)>,
     pub(super) questions: Vec<QuestionForm>,
+    pub(super) anchor_pending: bool,
 }
 
 struct LiveItem {
@@ -242,6 +243,7 @@ impl Workspace {
                 output: Vec::new(),
                 approvals: Vec::new(),
                 questions: Vec::new(),
+                anchor_pending: self.settings.general().anchor_prompt,
             },
         );
         cx.spawn(async move |view, cx| {
@@ -308,6 +310,16 @@ impl Workspace {
                 view.saving_sessions.remove(&id);
                 match result {
                     Ok((summary, record)) => {
+                        if view.requested_session.as_deref() != Some(&id) {
+                            view.finished_turns.insert(
+                                id.clone(),
+                                (
+                                    summary.cwd.clone(),
+                                    summary.title.clone(),
+                                    summary.updated_at,
+                                ),
+                            );
+                        }
                         let record = record.map(Rc::new);
                         view.nav.refresh_titles(std::slice::from_ref(&summary));
                         if view.project == summary.cwd {

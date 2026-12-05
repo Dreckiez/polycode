@@ -99,6 +99,7 @@ struct Workspace {
     rich_text: rich_text::Cache,
     drafts: HashMap<String, Entity<Input>>,
     turns: HashMap<String, conversation::ActiveTurn>,
+    finished_turns: HashMap<String, (String, String, i64)>,
     saving_sessions: HashSet<String>,
     notes: Vec<Note>,
     selected_note: Option<String>,
@@ -147,6 +148,7 @@ impl Workspace {
             rich_text: rich_text::Cache::default(),
             drafts: HashMap::new(),
             turns: HashMap::new(),
+            finished_turns: HashMap::new(),
             saving_sessions: HashSet::new(),
             notes: Vec::new(),
             selected_note: None,
@@ -383,6 +385,7 @@ impl Workspace {
     }
 
     fn focus_pane(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.finished_turns.remove(id);
         self.file_focus = false;
         if self.requested_session.as_deref() != Some(id) {
             self.sash_drag = None;
@@ -445,6 +448,9 @@ impl Workspace {
     }
 
     fn open_notes(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.general().notes_enabled {
+            return;
+        }
         self.nav.close_overlays();
         self.settings_open = false;
         self.current_diff = None;
@@ -777,8 +783,17 @@ impl Workspace {
         } else if count < previous {
             state.splice(count..previous, 0);
         }
+        if let Some(turn) = self.turns.get_mut(id) {
+            if std::mem::take(&mut turn.anchor_pending) {
+                state.scroll_to(gpui::ListOffset {
+                    item_ix: committed,
+                    offset_in_item: px(0.),
+                });
+            }
+        }
 
         let cache = self.rich_text.clone();
+        let bubbles = self.settings.general().chat_bubbles;
         let app = self.backend.clone();
         let workspace = cx.entity().downgrade();
         let cwd = session
@@ -797,9 +812,19 @@ impl Workspace {
                     .w_full()
                     .px_4()
                     .py_1()
-                    .child(rich_text::stored_message(
-                        &cache, &key, block, &cwd, &app, &workspace,
-                    ))
+                    .when(bubbles && block["role"] == "user", |row| {
+                        row.flex().justify_end().pl(px(48.))
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .when(bubbles && block["role"] == "user", |row| {
+                                row.max_w(gpui::relative(0.86))
+                            })
+                            .child(rich_text::stored_message(
+                                &cache, &key, block, &cwd, &app, &workspace,
+                            )),
+                    )
                     .into_any_element();
             }
             div().h_0().into_any_element()

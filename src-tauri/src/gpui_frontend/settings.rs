@@ -22,7 +22,11 @@ use super::{
 use crate::{
     harness,
     session_store::{self, SessionSummary},
+    skills::DiscoveredSkill,
 };
+
+#[path = "settings_pages.rs"]
+mod pages;
 
 #[derive(Default)]
 pub(super) struct Settings {
@@ -36,6 +40,10 @@ pub(super) struct Settings {
     login: Option<PendingLogin>,
     login_timer: Option<Task<()>>,
     account_menu: Option<Provider>,
+    skill_filter: Option<Entity<Input>>,
+    skills: Option<Vec<DiscoveredSkill>>,
+    skills_project: Option<String>,
+    skills_busy: bool,
 }
 
 struct AccountEditor {
@@ -53,7 +61,10 @@ struct PendingLogin {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Section {
     #[default]
+    General,
+    Keybindings,
     Accounts,
+    Skills,
     Archived,
 }
 
@@ -63,6 +74,9 @@ struct ProviderEntry {
 }
 
 impl Settings {
+    pub(super) fn general(&self) -> &preferences::General {
+        &self.preferences.general
+    }
     pub(super) fn preferred_provider(&self) -> Provider {
         self.preferences
             .preferred_provider
@@ -99,9 +113,18 @@ impl Workspace {
         self.nav.close_overlays();
         self.settings.account_menu = None;
         self.settings_open = true;
-        self.settings.section = Section::Accounts;
-        self.load_accounts(cx);
+        match self.settings.section {
+            Section::Skills => self.load_skills(cx),
+            Section::Accounts => self.load_accounts(cx),
+            Section::Archived => self.load_archived(cx),
+            _ => {}
+        }
         cx.notify();
+    }
+
+    pub(super) fn open_account_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings.section = Section::Accounts;
+        self.open_settings(cx);
     }
 
     pub(super) fn load_preferences(&mut self, cx: &mut Context<Self>) {
@@ -407,11 +430,17 @@ impl Workspace {
 
     pub(super) fn settings_view(&self, cx: &mut Context<Self>) -> Div {
         let sections = [
+            (Section::General, "General"),
+            (Section::Keybindings, "Keybindings"),
             (Section::Accounts, "Models & accounts"),
+            (Section::Skills, "Skills"),
             (Section::Archived, "Archived sessions"),
         ];
         let body = match self.settings.section {
+            Section::General => self.general_settings(cx),
+            Section::Keybindings => self.keybindings_view(cx),
             Section::Accounts => self.accounts_view(cx),
+            Section::Skills => self.skills_view(cx),
             Section::Archived => self.archived_view(cx),
         };
         div()
@@ -436,8 +465,11 @@ impl Workspace {
                             .child(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.settings.section = section;
-                                if section == Section::Archived {
-                                    this.load_archived(cx);
+                                match section {
+                                    Section::Archived => this.load_archived(cx),
+                                    Section::Skills => this.load_skills(cx),
+                                    Section::Accounts => this.load_accounts(cx),
+                                    _ => {}
                                 }
                                 cx.notify();
                             }))
@@ -686,7 +718,9 @@ impl Workspace {
                             control("manage-provider-accounts")
                                 .p_1()
                                 .child("Manage accounts…")
-                                .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.open_account_settings(cx)),
+                                ),
                         )
                         .child(control("close-account-menu").p_1().child("×").on_click(
                             cx.listener(|this, _, _, cx| {

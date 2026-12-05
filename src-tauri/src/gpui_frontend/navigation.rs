@@ -1037,11 +1037,13 @@ impl Workspace {
                             })),
                     ),
             )
-            .child(
-                control("title-notes")
-                    .child("Notes")
-                    .on_click(cx.listener(|this, _, _, cx| this.open_notes(cx))),
-            )
+            .when(self.settings.general().notes_enabled, |row| {
+                row.child(
+                    control("title-notes")
+                        .child("Notes")
+                        .on_click(cx.listener(|this, _, _, cx| this.open_notes(cx))),
+                )
+            })
             .child(
                 control("title-prefs")
                     .child("Settings")
@@ -1091,15 +1093,17 @@ impl Workspace {
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx))),
             )
-            .child(
-                control("sidebar-notes")
-                    .mx_2()
-                    .child("Notes")
-                    .when(self.show_notes || self.beside, |item| {
-                        item.bg(rgb(0x282828))
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.open_notes(cx))),
-            )
+            .when(self.settings.general().notes_enabled, |view| {
+                view.child(
+                    control("sidebar-notes")
+                        .mx_2()
+                        .child("Notes")
+                        .when(self.show_notes || self.beside, |item| {
+                            item.bg(rgb(0x282828))
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.open_notes(cx))),
+                )
+            })
             .child(
                 div().py_2().px_2().child(
                     control("project-select")
@@ -1153,6 +1157,74 @@ impl Workspace {
                 Sidebar::Files => self.file_tree(cx),
                 Sidebar::Changes => self.changes_tree(cx),
             })
+            .when(
+                self.settings.general().live_agents
+                    && (self.turns.len() > 1 || !self.finished_turns.is_empty()),
+                |view| view.child(self.working_agents(cx)),
+            )
+    }
+
+    fn working_agents(&self, cx: &mut Context<Self>) -> Div {
+        let mut active: Vec<_> = self
+            .turns
+            .values()
+            .map(|turn| {
+                (
+                    &turn.session.id,
+                    &turn.session.cwd,
+                    &turn.session.title,
+                    "Working",
+                    i64::MAX,
+                )
+            })
+            .collect();
+        active.extend(
+            self.finished_turns
+                .iter()
+                .map(|(id, (cwd, title, time))| (id, cwd, title, "Finished", *time)),
+        );
+        active.sort_by(|left, right| right.4.cmp(&left.4).then_with(|| left.2.cmp(right.2)));
+        div()
+            .flex()
+            .flex_col()
+            .mx_2()
+            .my_2()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0x303030))
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgb(0xa1a1a1))
+                    .child("Working agents"),
+            )
+            .child(
+                div()
+                    .id("working-agent-rows")
+                    .max_h(px(166.))
+                    .overflow_y_scroll()
+                    .children(active.into_iter().map(|(id, cwd, title, status, _)| {
+                        let (id, cwd) = (id.clone(), cwd.clone());
+                        control(format!("working-agent-{id}"))
+                            .w_full()
+                            .flex()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .child(div().flex_1().truncate().child(title.clone()))
+                            .child(div().text_color(rgb(0xa1a1a1)).child(status))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.project == cwd {
+                                    this.open_session(id.clone(), cx);
+                                } else {
+                                    this.open_project(cwd.clone(), Some(id.clone()), cx);
+                                }
+                            }))
+                    })),
+            )
     }
 
     fn project_menu(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
@@ -1404,7 +1476,7 @@ impl Workspace {
                                 if let Some(provider) = provider {
                                     this.toggle_account_menu(provider, cx);
                                 } else {
-                                    this.open_settings(cx);
+                                    this.open_account_settings(cx);
                                 }
                             })),
                     )

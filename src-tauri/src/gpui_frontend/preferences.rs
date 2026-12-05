@@ -16,6 +16,28 @@ pub(super) struct Preferences {
     pub(super) labels: BTreeMap<String, BTreeMap<String, String>>,
     pub(super) accounts: BTreeMap<String, BTreeMap<String, String>>,
     pub(super) preferred_provider: Option<String>,
+    pub(super) general: General,
+    pub(super) disabled_skills: Vec<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct General {
+    pub(super) chat_bubbles: bool,
+    pub(super) anchor_prompt: bool,
+    pub(super) notes_enabled: bool,
+    pub(super) live_agents: bool,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self {
+            chat_bubbles: false,
+            anchor_prompt: true,
+            notes_enabled: true,
+            live_agents: true,
+        }
+    }
 }
 
 impl Preferences {

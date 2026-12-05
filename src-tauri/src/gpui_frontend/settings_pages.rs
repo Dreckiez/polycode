@@ -1,0 +1,360 @@
+use gpui::{div, prelude::*, px, rgb, Context, Div, PathPromptOptions};
+
+use super::{control, provider_name, Input, Workspace};
+use crate::{fs, skills};
+
+impl Workspace {
+    pub(super) fn general_settings(&self, cx: &mut Context<Self>) -> Div {
+        let settings = self.settings.general();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_lg().child("General"))
+            .child(
+                setting(
+                    "Transcript layout",
+                    "Choose how prompts appear in the transcript.",
+                )
+                .child(
+                    div().flex().gap_1().children(
+                        [("Full width", false), ("Chat", true)].into_iter().map(
+                            |(label, bubbles)| {
+                                control(label)
+                                    .p_1()
+                                    .when(settings.chat_bubbles == bubbles, |button| {
+                                        button.bg(rgb(0x324159))
+                                    })
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.preferences.general.chat_bubbles = bubbles;
+                                        this.save_preferences(cx);
+                                        cx.notify();
+                                    }))
+                            },
+                        ),
+                    ),
+                ),
+            )
+            .child(
+                setting(
+                    "Anchor prompts to top",
+                    "Scroll to the new prompt when you send a message.",
+                )
+                .child(toggle("anchor-prompts", settings.anchor_prompt).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.settings.preferences.general.anchor_prompt =
+                            !this.settings.general().anchor_prompt;
+                        this.save_preferences(cx);
+                        cx.notify();
+                    }),
+                )),
+            )
+            .child(
+                setting(
+                    "Notes",
+                    "Show the markdown notebook and its workspace controls.",
+                )
+                .child(toggle("notes-enabled", settings.notes_enabled).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.settings.preferences.general.notes_enabled =
+                            !this.settings.general().notes_enabled;
+                        if !this.settings.general().notes_enabled {
+                            this.show_notes = false;
+                            this.beside = false;
+                        }
+                        this.save_preferences(cx);
+                        cx.notify();
+                    }),
+                )),
+            )
+            .child(
+                setting(
+                    "Working agents",
+                    "Show active conversations and completed turns from other tabs.",
+                )
+                .child(toggle("working-agents", settings.live_agents).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.settings.preferences.general.live_agents =
+                            !this.settings.general().live_agents;
+                        this.save_preferences(cx);
+                        cx.notify();
+                    }),
+                )),
+            )
+            .child(div().text_lg().child("About"))
+            .child(
+                setting("PolyCode", "GPUI desktop frontend")
+                    .child(div().text_sm().child(env!("CARGO_PKG_VERSION"))),
+            )
+    }
+
+    pub(super) fn keybindings_view(&self, _: &mut Context<Self>) -> Div {
+        const BINDINGS: [(&str, &str); 18] = [
+            ("New session", "Ctrl+T"),
+            ("Close focused tab", "Ctrl+W"),
+            ("Toggle sidebar", "Ctrl+B"),
+            ("Toggle terminal", "Ctrl+J"),
+            ("Search conversations", "Ctrl+K"),
+            ("Open project file", "Ctrl+P"),
+            ("Save file or note", "Ctrl+S"),
+            ("Split chat right", "Ctrl+D"),
+            ("Split chat down", "Ctrl+Shift+D"),
+            ("Find in file", "Ctrl+F"),
+            ("Replace in file", "Ctrl+Alt+F"),
+            ("Next match", "F3"),
+            ("Previous match", "Shift+F3"),
+            ("Undo", "Ctrl+Z"),
+            ("Redo", "Ctrl+Y"),
+            ("Move by word", "Ctrl+Left / Right"),
+            ("Close search or settings", "Esc"),
+            ("Copy selected text", "Ctrl+C"),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_lg().child("Keybindings"))
+            .children(BINDINGS.into_iter().map(|(label, key)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(0x303030))
+                    .child(div().flex_1().child(label))
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_xs()
+                            .p_1()
+                            .rounded_md()
+                            .bg(rgb(0x292929))
+                            .child(key),
+                    )
+            }))
+    }
+
+    pub(super) fn load_skills(&mut self, cx: &mut Context<Self>) {
+        if self.settings.skill_filter.is_none() {
+            let filter = cx.new(|cx| Input::new(String::new(), cx));
+            cx.observe(&filter, |_, _, cx| cx.notify()).detach();
+            self.settings.skill_filter = Some(filter);
+        }
+        let project = self.project.clone();
+        self.settings.skills_project = Some(project.clone());
+        self.settings.skills = None;
+        self.request(
+            move |_| {
+                let mut rows: Vec<_> = skills::list_skills(project.clone(), None)?
+                    .into_iter()
+                    .filter(|skill| skill.scope != "project")
+                    .collect();
+                rows.sort_by(|left, right| {
+                    left.source
+                        .cmp(&right.source)
+                        .then_with(|| left.name.cmp(&right.name))
+                });
+                Ok((project, rows))
+            },
+            |this, (project, rows), _| {
+                if this.settings.skills_project.as_ref() == Some(&project) {
+                    this.settings.skills = Some(rows);
+                }
+            },
+            cx,
+        );
+    }
+
+    fn import_skill(&mut self, directory: bool, cx: &mut Context<Self>) {
+        if self.settings.skills_busy {
+            return;
+        }
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: !directory,
+            directories: directory,
+            multiple: false,
+            prompt: Some(if directory {
+                "Select skill folder".into()
+            } else {
+                "Select SKILL.md".into()
+            }),
+        });
+        cx.spawn(async move |view, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.first() else { return };
+            let path = fs::path_to_js(path);
+            let _ = view.update(cx, |view, cx| {
+                if view.settings.skills_busy {
+                    return;
+                }
+                view.settings.skills_busy = true;
+                view.request(
+                    move |_| Ok(skills::import_skill(path)),
+                    |view, result, cx| {
+                        view.settings.skills_busy = false;
+                        match result {
+                            Ok(_) => view.load_skills(cx),
+                            Err(error) => view.error = Some(error),
+                        }
+                    },
+                    cx,
+                );
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_skill(&mut self, path: &str, cx: &mut Context<Self>) {
+        let disabled = &mut self.settings.preferences.disabled_skills;
+        if let Some(index) = disabled.iter().position(|entry| entry == path) {
+            disabled.remove(index);
+        } else {
+            disabled.push(path.to_owned());
+        }
+        self.save_preferences(cx);
+        cx.notify();
+    }
+
+    pub(super) fn skills_view(&self, cx: &mut Context<Self>) -> Div {
+        let filter = self
+            .settings
+            .skill_filter
+            .as_ref()
+            .map(|input| input.read(cx).text().trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let busy = self.settings.skills_busy;
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_lg().child("Skills"))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(div().text_xs().child("Filter skills"))
+                            .child(
+                                div()
+                                    .border_1()
+                                    .border_color(rgb(0x303030))
+                                    .rounded_md()
+                                    .px_2()
+                                    .children(self.settings.skill_filter.iter().cloned()),
+                            ),
+                    )
+                    .when(!busy, |row| {
+                        row.child(
+                            control("refresh-skills")
+                                .p_1()
+                                .child("Refresh")
+                                .on_click(cx.listener(|this, _, _, cx| this.load_skills(cx))),
+                        )
+                        .child(
+                            control("import-skill-file")
+                                .p_1()
+                                .child("Add file")
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.import_skill(false, cx)),
+                                ),
+                        )
+                        .child(
+                            control("import-skill-folder")
+                                .p_1()
+                                .child("Add folder")
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.import_skill(true, cx)),
+                                ),
+                        )
+                    })
+                    .when(busy, |row| row.child("Importing…")),
+            );
+        let Some(skills) = &self.settings.skills else {
+            return page.child("Scanning skill folders…");
+        };
+        let mut previous = None;
+        for skill in skills.iter().filter(|skill| {
+            filter.is_empty()
+                || [&skill.name, &skill.description, &skill.source]
+                    .into_iter()
+                    .any(|value| value.to_ascii_lowercase().contains(&filter))
+        }) {
+            if previous != Some(skill.source.as_str()) {
+                previous = Some(skill.source.as_str());
+                page = page.child(
+                    div()
+                        .pt_3()
+                        .text_sm()
+                        .child(provider_name(&skill.source).to_owned()),
+                );
+            }
+            let enabled = !self
+                .settings
+                .preferences
+                .disabled_skills
+                .contains(&skill.path);
+            let reveal = skill.path.clone();
+            let path = skill.path.clone();
+            page = page.child(
+                setting(&skill.name, &skill.description)
+                    .child(
+                        control(format!("reveal-skill-{reveal}"))
+                            .p_1()
+                            .child("Reveal")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let path = reveal.clone();
+                                this.request(
+                                    move |_| tauri::async_runtime::block_on(fs::reveal_path(path)),
+                                    |_, (), _| {},
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        toggle(format!("skill-enabled-{path}"), enabled).on_click(
+                            cx.listener(move |this, _, _, cx| this.toggle_skill(&path, cx)),
+                        ),
+                    ),
+            );
+        }
+        page.when(previous.is_none(), |page| page.child("No matching skills"))
+    }
+}
+
+fn setting(label: &str, description: &str) -> Div {
+    div()
+        .flex()
+        .gap_3()
+        .items_center()
+        .px_3()
+        .py_2()
+        .border_b_1()
+        .border_color(rgb(0x303030))
+        .child(div().flex_1().min_w_0().child(label.to_owned()).when(
+            !description.is_empty(),
+            |label| {
+                label.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xa1a1a1))
+                        .child(description.to_owned()),
+                )
+            },
+        ))
+}
+
+fn toggle(id: impl Into<gpui::ElementId>, enabled: bool) -> gpui::Stateful<Div> {
+    control(id)
+        .p_1()
+        .when(enabled, |button| button.bg(rgb(0x324159)))
+        .child(if enabled { "On" } else { "Off" })
+}
