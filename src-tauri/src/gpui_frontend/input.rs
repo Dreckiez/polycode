@@ -25,6 +25,8 @@ use super::attachments::Paste;
 
 #[path = "input_assist.rs"]
 mod assist;
+#[path = "input_folding.rs"]
+mod folding;
 
 pub(super) struct Submit;
 
@@ -38,7 +40,11 @@ pub(super) struct Input {
     cursor: usize,
     marked: Option<Range<usize>>,
     focus: FocusHandle,
-    layout: Option<(Bounds<Pixels>, Rc<Vec<WrappedLine>>)>,
+    layout: Option<(
+        Bounds<Pixels>,
+        Rc<Vec<WrappedLine>>,
+        Rc<folding::Projection>,
+    )>,
     shape: Rc<RefCell<Option<Shape>>>,
     scroll: ScrollHandle,
     dragging: bool,
@@ -54,6 +60,7 @@ pub(super) struct Input {
     diagnostics: Arc<Vec<syntax::Diagnostic>>,
     analysis: Option<HighlightJob>,
     assist: assist::Assist,
+    folding: folding::Folding,
 }
 
 struct Shape {
@@ -114,6 +121,7 @@ impl Input {
             diagnostics: Arc::default(),
             analysis: None,
             assist: assist::Assist::default(),
+            folding: folding::Folding::default(),
         }
     }
 
@@ -129,6 +137,7 @@ impl Input {
         self.path = Some(path);
         self.syntax = Arc::new(Vec::new());
         self.diagnostics = Arc::default();
+        self.folding = folding::Folding::default();
         self.shape.borrow_mut().take();
         self.highlight(Duration::ZERO, cx);
         cx.notify();
@@ -189,6 +198,9 @@ impl Input {
 
     pub(super) fn select(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
         self.cancel_assist();
+        if self.folding.reveal(range.end, &self.text) {
+            self.shape.borrow_mut().take();
+        }
         self.anchor = range.start;
         self.cursor = range.end;
         self.reveal();
@@ -265,6 +277,8 @@ impl Input {
         let changed = self.text[range.clone()] != *text;
         if changed {
             self.text.replace_range(range, text);
+            self.folding
+                .edited(start, old_end, start + text.len(), &self.text);
             self.diagnostics = Arc::default();
             self.shape.borrow_mut().take();
             self.revision = self.revision.wrapping_add(1);
@@ -314,6 +328,7 @@ impl Input {
                 }
                 input.syntax = Arc::new(result.spans);
                 input.diagnostics = Arc::new(result.diagnostics);
+                input.folding.set(result.folds, &input.text);
                 input.shape.borrow_mut().take();
                 cx.notify();
             });
@@ -358,6 +373,9 @@ impl Input {
     }
 
     fn move_to(&mut self, offset: usize, select: bool) {
+        if self.folding.reveal(offset, &self.text) {
+            self.shape.borrow_mut().take();
+        }
         self.cursor = offset;
         if !select {
             self.anchor = offset;
@@ -462,6 +480,36 @@ impl Input {
         let key = &event.keystroke;
         let shift = key.modifiers.shift;
         let selected = self.selection();
+        if self.path.is_some() && key.modifiers.control && key.modifiers.shift {
+            match key.key.as_str() {
+                "[" | "bracketleft" => {
+                    self.toggle_fold(self.line(self.cursor).start, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "]" | "bracketright" => {
+                    let line = self.line(self.cursor).start;
+                    if self.folding.marker(line) == Some("▸") {
+                        self.toggle_fold(line, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if self.path.is_some()
+            && key.modifiers.control
+            && key.modifiers.alt
+            && matches!(key.key.as_str(), "]" | "bracketright")
+        {
+            if self.folding.unfold_all() {
+                self.shape.borrow_mut().take();
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.path.is_some() && self.marked.is_none() {
             if !key.modifiers.control
                 && !key.modifiers.alt
@@ -618,7 +666,8 @@ impl Input {
     }
 
     fn position(&self, offset: usize) -> Option<Point<Pixels>> {
-        let (bounds, lines) = self.layout.as_ref()?;
+        let (bounds, lines, projection) = self.layout.as_ref()?;
+        let offset = projection.display(offset);
         let mut start = 0;
         let mut origin = bounds.origin;
         for line in lines {
@@ -634,7 +683,7 @@ impl Input {
     }
 
     fn hit(&self, position: Point<Pixels>) -> usize {
-        let Some((bounds, lines)) = &self.layout else {
+        let Some((bounds, lines, projection)) = &self.layout else {
             return 0;
         };
         let mut local = position - bounds.origin;
@@ -646,12 +695,26 @@ impl Input {
                 let within = line
                     .closest_index_for_position(local, line_height())
                     .unwrap_or_else(|offset| offset);
-                return (start + within).min(self.text.len());
+                return projection.source(start + within).min(self.text.len());
             }
             local.y -= height;
             start += line.len() + 1;
         }
         self.text.len()
+    }
+
+    fn toggle_fold(&mut self, header: usize, cx: &mut Context<Self>) -> bool {
+        let Some(hidden) = self.folding.toggle(header, &self.text) else {
+            return false;
+        };
+        if self.folding.marker(header) == Some("▸") && hidden.contains(&self.cursor) {
+            self.anchor = header;
+            self.cursor = header;
+        }
+        self.cancel_assist();
+        self.shape.borrow_mut().take();
+        cx.notify();
+        true
     }
 }
 
@@ -777,6 +840,16 @@ impl Render for Input {
                     this.focus.focus(window, cx);
                     this.cancel_assist();
                     let at = this.hit(event.position);
+                    if this.path.is_some()
+                        && this.layout.as_ref().is_some_and(|(bounds, _, _)| {
+                            event.position.x >= bounds.origin.x - gutter_width(true)
+                                && event.position.x < bounds.origin.x
+                        })
+                        && this.toggle_fold(this.line(at).start, cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
                     this.dragging = true;
                     this.vertical_x = None;
                     if event.click_count == 2 && !event.modifiers.shift {
@@ -886,6 +959,7 @@ fn measured_shape(
     syntax: &[Span],
     width: Pixels,
     window: &Window,
+    projection: &folding::Projection,
 ) -> (Rc<Vec<WrappedLine>>, Pixels) {
     let style = window.text_style();
     let font = style.font();
@@ -901,7 +975,8 @@ fn measured_shape(
             return (cached.lines.clone(), cached.height);
         }
     }
-    let lines = Rc::new(shape(text, syntax, width, window));
+    let (visible, spans) = projection.text_and_spans(text, syntax);
+    let lines = Rc::new(shape(&visible, &spans, width, window));
     let height = lines
         .iter()
         .map(|line| line.size(line_height()).height)
@@ -939,6 +1014,7 @@ impl Element for InputElement {
         let text = self.0.read(cx).text.clone();
         let spans = self.0.read(cx).syntax.clone();
         let cache = self.0.read(cx).shape.clone();
+        let projection = self.0.read(cx).folding.projection.clone();
         let gutter = gutter_width(self.0.read(cx).path.is_some());
         let mut style = Style::default();
         style.size.width = relative(1.).into();
@@ -947,8 +1023,14 @@ impl Element for InputElement {
                 AvailableSpace::Definite(width) => width,
                 _ => px(400.),
             });
-            let (_, height) =
-                measured_shape(&cache, &text, &spans, (width - gutter).max(px(1.)), window);
+            let (_, height) = measured_shape(
+                &cache,
+                &text,
+                &spans,
+                (width - gutter).max(px(1.)),
+                window,
+                &projection,
+            );
             size(width, height)
         });
         (id, ())
@@ -971,6 +1053,7 @@ impl Element for InputElement {
             &input.syntax,
             (bounds.size.width - gutter).max(px(1.)),
             window,
+            &input.folding.projection,
         )
         .0
     }
@@ -992,6 +1075,7 @@ impl Element for InputElement {
         let cursor = input.cursor;
         let diagnostics = input.diagnostics.clone();
         let gutter = gutter_width(input.path.is_some());
+        let projection = input.folding.projection.clone();
         let visible = window.content_mask().bounds.intersect(&bounds);
         let text_bounds = Bounds::new(
             bounds.origin + point(gutter, px(0.)),
@@ -999,8 +1083,9 @@ impl Element for InputElement {
         );
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.0.clone()), cx);
         let mut origin = text_bounds.origin;
-        let mut start = 0;
+        let mut display_start = 0;
         for (index, line) in lines.iter().enumerate() {
+            let start = projection.source(display_start);
             let end = start + line.len();
             let height = line.size(line_height()).height;
             if origin.y >= visible.bottom() {
@@ -1008,11 +1093,13 @@ impl Element for InputElement {
             }
             if origin.y + height <= visible.top() {
                 origin.y += height;
-                start = end + 1;
+                display_start += line.len() + 1;
                 continue;
             }
             if gutter > px(0.) {
-                let label = (index + 1).to_string();
+                let marker = self.0.read(cx).folding.marker(start);
+                let number = projection.line_number(display_start, index);
+                let label = format!("{number} {}", marker.unwrap_or(" "));
                 let color = if (start..=end).contains(&cursor) {
                     0xebebeb
                 } else {
@@ -1117,9 +1204,10 @@ impl Element for InputElement {
                 }
             }
             origin.y += height;
-            start = end + 1;
+            display_start += line.len() + 1;
         }
-        self.0
-            .update(cx, |input, _| input.layout = Some((text_bounds, lines)));
+        self.0.update(cx, |input, _| {
+            input.layout = Some((text_bounds, lines, projection))
+        });
     }
 }

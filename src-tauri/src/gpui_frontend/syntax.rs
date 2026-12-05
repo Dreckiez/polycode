@@ -27,12 +27,25 @@ impl Span {
 struct Analysis {
     tokens: Vec<Token>,
     diagnostics: Vec<Diagnostic>,
+    folds: Vec<FoldOffset>,
 }
 
 #[derive(Default)]
 pub(super) struct DocumentAnalysis {
     pub(super) spans: Vec<Span>,
     pub(super) diagnostics: Vec<Diagnostic>,
+    pub(super) folds: Vec<Fold>,
+}
+
+#[derive(Deserialize)]
+struct FoldOffset {
+    from: usize,
+    to: usize,
+}
+
+pub(super) struct Fold {
+    pub(super) header: usize,
+    pub(super) hidden: Range<usize>,
 }
 
 #[derive(Deserialize)]
@@ -296,9 +309,31 @@ pub(super) fn analyze_document(
         warning.to = byte(warning.to).max(warning.from);
     }
     diagnostics.sort_by_key(|warning| warning.from);
+    let mut folds: Vec<_> = analysis
+        .folds
+        .into_iter()
+        .filter_map(|range| {
+            let from = byte(range.from);
+            let to = byte(range.to);
+            if from >= to {
+                return None;
+            }
+            let header = source[..from].rfind('\n').map_or(0, |at| at + 1);
+            let start = from + source[from..to].find('\n')? + 1;
+            // Keep the closing line visible where it contains syntax, such as "}".
+            let end = start + source[start..to].rfind('\n').map_or(0, |at| at + 1);
+            (start < end).then_some(Fold {
+                header,
+                hidden: start..end,
+            })
+        })
+        .collect();
+    folds.sort_by_key(|fold| (fold.header, std::cmp::Reverse(fold.hidden.end)));
+    folds.dedup_by_key(|fold| fold.header);
     Ok(DocumentAnalysis {
         spans,
         diagnostics: analysis.diagnostics,
+        folds,
     })
 }
 

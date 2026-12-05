@@ -276,7 +276,7 @@ impl Workspace {
     }
 
     pub(super) fn keybindings_view(&self, _: &mut Context<Self>) -> Div {
-        const BINDINGS: [(&str, &str); 21] = [
+        const BINDINGS: [(&str, &str); 23] = [
             ("New session", "Ctrl+T"),
             ("Close focused tab", "Ctrl+W"),
             ("Toggle sidebar", "Ctrl+B"),
@@ -293,6 +293,8 @@ impl Workspace {
             ("Previous match", "Shift+F3"),
             ("Show editor completions", "Ctrl+Space"),
             ("Format document", "Shift+Alt+F"),
+            ("Fold / unfold current region", "Ctrl+Shift+[ / ]"),
+            ("Unfold all", "Ctrl+Alt+]"),
             ("Undo", "Ctrl+Z"),
             ("Redo", "Ctrl+Y"),
             ("Move by word", "Ctrl+Left / Right"),
