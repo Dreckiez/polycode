@@ -1,18 +1,21 @@
 mod backend;
+mod changes;
 mod codex;
 mod conversation;
 mod files;
 mod input;
+mod navigation;
+mod settings;
 mod terminal;
 mod updates;
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, px, rgb, size, App, Application, Bounds, Context, Div, ElementId, Entity,
-    PathPromptOptions, Stateful, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    div, list, prelude::*, px, rgb, size, App, Application, Bounds, Context, Div, ElementId,
+    Entity, FocusHandle, FollowMode, ListAlignment, ListState, PathPromptOptions, Role, Stateful,
+    TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use tauri::{AppHandle, Manager};
 
@@ -21,6 +24,7 @@ use crate::{
     session_store::{self, SessionRecord, SessionSummary},
 };
 use input::Input;
+use navigation::Navigation;
 use terminal::Terminal;
 
 pub(crate) fn run() -> Result<(), String> {
@@ -28,6 +32,7 @@ pub(crate) fn run() -> Result<(), String> {
     let backend = backend::Backend::start()?;
     let host = backend.app.clone();
     Application::with_platform(Rc::new(platform)).run(move |cx: &mut App| {
+        navigation::bind_keys(cx);
         let result = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -42,7 +47,12 @@ pub(crate) fn run() -> Result<(), String> {
                 window_min_size: Some(size(px(800.), px(520.))),
                 ..Default::default()
             },
-            move |_, cx| cx.new(|cx| Workspace::new(host, cx)),
+            move |window, cx| {
+                let workspace = cx.new(|cx| Workspace::new(host, cx));
+                let focus = workspace.read(cx).focus.clone();
+                focus.focus(window, cx);
+                workspace
+            },
         );
         if let Err(error) = result {
             eprintln!("Could not open the PolyCode window: {error}");
@@ -56,13 +66,18 @@ pub(crate) fn run() -> Result<(), String> {
 
 struct Workspace {
     backend: AppHandle,
+    focus: FocusHandle,
     project: String,
+    nav: Navigation,
     sessions: Vec<SessionSummary>,
-    session: Option<SessionRecord>,
+    session: Option<Rc<SessionRecord>>,
     requested_session: Option<String>,
     composer: Entity<Input>,
-    active_turn: Option<conversation::ActiveTurn>,
-    saving_session: bool,
+    session_cache: HashMap<String, Rc<SessionRecord>>,
+    transcript_lists: HashMap<String, ListState>,
+    drafts: HashMap<String, Entity<Input>>,
+    turns: HashMap<String, conversation::ActiveTurn>,
+    saving_sessions: HashSet<String>,
     notes: Vec<Note>,
     selected_note: Option<String>,
     note_drafts: HashMap<String, NoteDraft>,
@@ -70,6 +85,11 @@ struct Workspace {
     show_notes: bool,
     beside: bool,
     files: files::Files,
+    file_context: Option<String>,
+    changes: HashMap<String, crate::fs::GitDiffIndex>,
+    current_diff: Option<changes::Diff>,
+    settings_open: bool,
+    settings: settings::Settings,
     terminal: Option<Entity<Terminal>>,
     terminal_open: bool,
     updates: Vec<String>,
@@ -85,13 +105,18 @@ impl Workspace {
     fn new(backend: AppHandle, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             backend,
+            focus: cx.focus_handle(),
             project: crate::default_cwd(),
+            nav: Navigation::new(),
             sessions: Vec::new(),
             session: None,
             requested_session: None,
             composer: cx.new(|cx| Input::new(String::new(), cx)),
-            active_turn: None,
-            saving_session: false,
+            session_cache: HashMap::new(),
+            transcript_lists: HashMap::new(),
+            drafts: HashMap::new(),
+            turns: HashMap::new(),
+            saving_sessions: HashSet::new(),
             notes: Vec::new(),
             selected_note: None,
             note_drafts: HashMap::new(),
@@ -99,6 +124,11 @@ impl Workspace {
             show_notes: false,
             beside: false,
             files: files::Files::default(),
+            file_context: None,
+            changes: HashMap::new(),
+            current_diff: None,
+            settings_open: false,
+            settings: settings::Settings::default(),
             terminal: None,
             terminal_open: false,
             updates: Vec::new(),
@@ -114,18 +144,14 @@ impl Workspace {
                     .filter(|project| *project != "~" && !project.trim().is_empty())
                     .map(str::to_owned)
                     .unwrap_or(fallback);
-                let selected = snapshot.as_ref().and_then(|snapshot| {
-                    let active_tab = snapshot["activeTabId"].as_str()?;
-                    snapshot["tabs"]
-                        .as_array()?
-                        .iter()
-                        .find(|tab| tab["id"].as_str() == Some(active_tab))?["focusedId"]
-                        .as_str()
-                        .map(str::to_owned)
-                });
-                Ok((project, selected))
+                Ok((project, snapshot))
             },
-            |this, (project, selected), cx| this.open_project(project, selected, cx),
+            |this, (project, snapshot), cx| {
+                if this.nav.projects.is_empty() {
+                    let selected = snapshot.and_then(|snapshot| this.nav.restore(&snapshot));
+                    this.open_project(project, selected, cx);
+                }
+            },
             cx,
         );
         updates::check(cx);
@@ -155,9 +181,6 @@ impl Workspace {
     }
 
     fn choose_project(&mut self, cx: &mut Context<Self>) {
-        if self.active_turn.is_some() || self.saving_session {
-            return;
-        }
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -183,14 +206,15 @@ impl Workspace {
     }
 
     fn open_project(&mut self, project: String, selected: Option<String>, cx: &mut Context<Self>) {
-        if self.active_turn.is_some() || self.saving_session {
-            return;
-        }
         if self.project != project {
-            self.terminal = None;
-            self.terminal_open = false;
-            self.files = files::Files::default();
+            self.nav
+                .remember_active(&self.project, self.requested_session.as_deref());
+            self.switch_project_surfaces(&project, cx);
         }
+        self.nav.remember_project(&project);
+        self.nav.close_overlays();
+        self.settings_open = false;
+        let selected = selected.or_else(|| self.nav.last_session(&project));
         self.project = project.clone();
         self.session = None;
         self.requested_session = None;
@@ -209,10 +233,15 @@ impl Workspace {
                     .into_iter()
                     .filter(|session| !session.archived)
                     .collect();
+                this.nav.refresh_titles(&project, &this.sessions);
                 let selected = selected
-                    .filter(|id| this.sessions.iter().any(|session| &session.id == id))
+                    .filter(|id| {
+                        this.session_cache.contains_key(id)
+                            || this.sessions.iter().any(|session| &session.id == id)
+                    })
+                    .or_else(|| this.nav.first_session(&project))
                     .or_else(|| this.sessions.first().map(|session| session.id.clone()));
-                if let Some(selected) = selected {
+                if let Some(selected) = selected.filter(|_| this.requested_session.is_none()) {
                     this.open_session(selected, cx);
                 }
             },
@@ -233,20 +262,45 @@ impl Workspace {
     }
 
     fn open_session(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.active_turn.is_some() || self.saving_session {
-            return;
-        }
+        let title = self
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+            .map(|session| session.title.as_str());
+        self.nav.ensure_tab(&self.project, &id, title);
+        self.nav.close_overlays();
+        self.settings_open = false;
+        self.current_diff = None;
         self.requested_session = Some(id.clone());
-        self.session = None;
+        self.session = self.session_cache.get(&id).cloned();
         self.show_notes = false;
         self.files.close();
-        self.composer.update(cx, |input, cx| input.clear(cx));
+        self.composer = self
+            .drafts
+            .entry(id.clone())
+            .or_insert_with(|| cx.new(|cx| Input::new(String::new(), cx)))
+            .clone();
+        if self.session.is_some()
+            || self.turns.contains_key(&id)
+            || self.saving_sessions.contains(&id)
+        {
+            cx.notify();
+            return;
+        }
         self.request(
             move |app| {
                 let session = session_store::session_get(app.state(), id.clone())?;
                 Ok((id, session))
             },
             |this, (id, session), _| {
+                let session = session.map(Rc::new);
+                if let Some(session) = &session {
+                    this.nav.set_title(&session.id, &session.title);
+                    if this.requested_session.as_ref() == Some(&id) {
+                        this.session_cache
+                            .insert(session.id.clone(), session.clone());
+                    }
+                }
                 if this.requested_session.as_ref() == Some(&id) {
                     this.session = session;
                 }
@@ -256,6 +310,9 @@ impl Workspace {
     }
 
     fn open_notes(&mut self, cx: &mut Context<Self>) {
+        self.nav.close_overlays();
+        self.settings_open = false;
+        self.current_diff = None;
         self.files.close();
         self.show_notes = true;
         self.beside = false;
@@ -464,208 +521,313 @@ impl Workspace {
             })
     }
 
-    fn transcript(&self, cx: &mut Context<Self>) -> Div {
-        let Some(session) = &self.session else {
+    fn transcript(&mut self, cx: &mut Context<Self>) -> Div {
+        let Some(session) = self.session.clone() else {
             return div()
-                .p_5()
-                .text_color(rgb(0xa0a0a0))
-                .child("Select a session");
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(div().text_lg().child("PolyCode"))
+                .child(
+                    control("empty-new-session")
+                        .child("New session")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.new_session(cx);
+                            this.composer.read(cx).focus_handle().focus(window, cx);
+                        })),
+                )
+                .child(
+                    control("empty-open-project")
+                        .child("Open project…")
+                        .on_click(cx.listener(|this, _, _, cx| this.choose_project(cx))),
+                );
         };
-        let rows = session
-            .blocks
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|block| {
-                let text = block["text"].as_str().filter(|text| !text.is_empty())?;
+        let live = self.live_turn();
+        let committed = session.blocks.as_array().map_or(0, Vec::len);
+        let count = committed + if live.is_some() { 2 } else { 0 };
+        let list_state = self
+            .transcript_lists
+            .entry(session.id.clone())
+            .or_insert_with(|| {
+                let state = ListState::new(count, ListAlignment::Top, px(800.));
+                state.set_follow_mode(FollowMode::Tail);
+                state
+            });
+        let previous = list_state.item_count();
+        if count > previous {
+            list_state.splice(previous..previous, count - previous);
+        } else if count < previous {
+            list_state.splice(count..previous, 0);
+        }
+        let title = session.title.clone();
+        let transcript = list(list_state.clone(), move |index, _, _| {
+            if let Some(block) = session.blocks.get(index) {
+                let text = block["text"]
+                    .as_str()
+                    .filter(|text| !text.is_empty())
+                    .or_else(|| block["tool"]["title"].as_str())
+                    .unwrap_or_default();
+                if text.is_empty() {
+                    return div().h_0().into_any_element();
+                }
                 let role = match block["role"].as_str() {
                     Some("user") => "You",
                     Some("assistant") => "Assistant",
                     Some("tool") => "Tool",
+                    Some("reasoning") => "Reasoning",
                     _ => "Session",
                 };
-                Some(message_row(role, text.to_owned()))
-            });
+                return message_row(role, text.to_owned()).into_any_element();
+            }
+            if let Some((prompt, response)) = &live {
+                let row = if index == committed {
+                    message_row("You", prompt.clone())
+                } else {
+                    message_row("Assistant", response.clone())
+                };
+                return row.into_any_element();
+            }
+            div().h_0().into_any_element()
+        });
         div()
             .size_full()
             .flex()
             .flex_col()
             .min_h_0()
-            .p_4()
-            .gap_3()
-            .child(div().text_lg().truncate().child(session.title.clone()))
             .child(
                 div()
-                    .id("transcript")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
+                    .flex_shrink_0()
+                    .px_4()
+                    .h(px(33.))
                     .flex()
-                    .flex_col()
-                    .gap_2()
-                    .children(rows)
-                    .children(self.live_turn()),
+                    .items_center()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(rgb(0xa1a1a1))
+                    .child(title),
             )
-            .child(self.composer_view(cx))
+            .child(transcript.flex_1().min_h_0())
+            .child(div().w_full().px_3().pb_3().child(self.composer_view(cx)))
     }
 }
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let path = PathBuf::from(&self.project);
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.project.clone());
-        let sessions = self.sessions.iter().map(|session| {
-            let id = session.id.clone();
-            control(format!("session-{id}"))
-                .w_full()
-                .when(self.requested_session.as_ref() == Some(&id), |row| {
-                    row.bg(rgb(0x333333))
-                })
-                .child(div().truncate().child(session.title.clone()))
-                .on_click(cx.listener(move |this, _, _, cx| this.open_session(id.clone(), cx)))
-        });
+        use navigation::{
+            Back, CloseTab, FindFile, NewTab, SaveFile, Search, ToggleSidebar, ToggleTerminal,
+        };
         div()
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "j" && event.keystroke.modifiers.control {
-                    this.toggle_terminal(window, cx);
-                    cx.stop_propagation();
+            .key_context("PolyCode")
+            .track_focus(&self.focus)
+            .size_full()
+            .font_family("Segoe UI")
+            .text_size(px(13.))
+            .bg(rgb(0x171717))
+            .text_color(rgb(0xebebeb))
+            .flex()
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| {
+                this.new_session(cx);
+                this.composer.read(cx).focus_handle().focus(window, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &CloseTab, window, cx| this.handle_close_tab(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.nav.sidebar_open = !this.nav.sidebar_open;
+                cx.notify();
+            }))
+            .on_action(
+                cx.listener(|this, _: &ToggleTerminal, window, cx| {
+                    this.toggle_terminal(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &Search, window, cx| this.open_search(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &FindFile, window, cx| this.open_file_picker(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &SaveFile, _, cx| {
+                if this.files.visible {
+                    this.save_file(cx);
+                } else if this.show_notes || this.beside {
+                    this.save_note(cx);
                 }
             }))
-            .size_full()
-            .bg(rgb(0x171717))
-            .text_color(rgb(0xe4e4e4))
-            .flex()
-            .flex_col()
+            .on_action(cx.listener(|this, _: &Back, _, cx| {
+                if this.nav.search.is_some()
+                    || this.settings_open
+                    || this.show_notes
+                    || this.file_context.is_some()
+                {
+                    this.nav.close_overlays();
+                    this.settings_open = false;
+                    this.show_notes = false;
+                    this.file_context = None;
+                    cx.notify();
+                }
+            }))
+            .when(self.nav.sidebar_open, |body| body.child(self.sidebar(cx)))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .p_2()
-                    .border_b_1()
-                    .border_color(rgb(0x303030))
-                    .child(
-                        control("open-project")
-                            .child("Open project")
-                            .on_click(cx.listener(|this, _, _, cx| this.choose_project(cx))),
-                    )
-                    .child(div().flex_1().truncate().child(name))
-                    .child(
-                        control("files-toggle")
-                            .child("Files")
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_files(cx))),
-                    )
-                    .child(control("terminal-toggle").child("Terminal").on_click(
-                        cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx)),
-                    ))
-                    .child(
-                        control("notes")
-                            .child("Notes")
-                            .on_click(cx.listener(|this, _, _, cx| this.open_notes(cx))),
-                    ),
-            )
-            .when_some(self.error.clone(), |window, error| {
-                window.child(div().px_4().py_2().bg(rgb(0x4c292a)).child(error))
-            })
-            .when(!self.updates.is_empty(), |window| {
-                window.child(
-                    div()
-                        .px_4()
-                        .py_1()
-                        .bg(rgb(0x252f3b))
-                        .flex()
-                        .items_center()
-                        .child(div().flex_1().children(self.updates.iter().cloned()))
-                        .child(control("dismiss-cli-updates").child("Dismiss").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.updates.clear();
-                                cx.notify();
-                            }),
-                        )),
-                )
-            })
-            .child(
-                div()
-                    .flex()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
-                    .child(
-                        div()
-                            .id("sessions")
-                            .w(px(235.))
-                            .flex_shrink_0()
-                            .overflow_y_scroll()
-                            .border_r_1()
-                            .border_color(rgb(0x303030))
-                            .p_2()
-                            .child(
-                                control("new-session")
-                                    .child("New Codex session")
-                                    .on_click(cx.listener(|this, _, _, cx| this.new_session(cx))),
-                            )
-                            .children(sessions),
-                    )
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(self.title_tabs(cx))
+                    .when_some(self.error.clone(), |body, error| {
+                        body.child(
+                            div()
+                                .px_3()
+                                .py_1()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .bg(rgb(0x4c292a))
+                                .child(div().flex_1().min_w_0().child(error))
+                                .child(control("dismiss-error").p_1().child("×").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.error = None;
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                    })
+                    .when(!self.updates.is_empty(), |body| {
+                        body.child(
+                            div()
+                                .px_3()
+                                .py_1()
+                                .bg(rgb(0x252f3b))
+                                .flex()
+                                .items_center()
+                                .child(div().flex_1().children(self.updates.iter().cloned()))
+                                .child(
+                                    control("dismiss-cli-updates")
+                                        .p_1()
+                                        .child("Dismiss")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.updates.clear();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(self.file_context.is_some(), |body| {
+                        body.child(self.file_context_menu(cx))
+                    })
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .child(if self.files.visible {
-                                self.files_view(cx)
-                            } else if self.show_notes {
-                                self.notes_view(cx)
-                            } else {
-                                self.transcript(cx)
-                            }),
+                            .flex()
+                            .child(div().flex_1().min_w_0().min_h_0().child(
+                                if self.nav.search.is_some() {
+                                    self.search_view(cx)
+                                } else if self.settings_open {
+                                    self.settings_view(cx)
+                                } else if self.show_notes {
+                                    self.notes_view(cx)
+                                } else if self.files.visible {
+                                    self.files_view(cx)
+                                } else if self.current_diff.is_some() {
+                                    self.diff_view(cx)
+                                } else {
+                                    self.transcript(cx)
+                                },
+                            ))
+                            .when(
+                                self.beside
+                                    && !self.show_notes
+                                    && !self.settings_open
+                                    && self.nav.search.is_none(),
+                                |body| {
+                                    body.child(
+                                        div()
+                                            .w(px(360.))
+                                            .max_w(gpui::relative(0.45))
+                                            .flex_shrink_0()
+                                            .border_l_1()
+                                            .border_color(rgb(0x303030))
+                                            .child(self.notes_view(cx)),
+                                    )
+                                },
+                            ),
                     )
-                    .when(self.beside && !self.show_notes, |body| {
-                        body.child(
-                            div()
-                                .w(px(340.))
-                                .flex_shrink_0()
-                                .border_l_1()
-                                .border_color(rgb(0x303030))
-                                .child(self.notes_view(cx)),
-                        )
-                    }),
-            )
-            .when_some(
-                self.terminal.as_ref().filter(|_| self.terminal_open),
-                |body, terminal| {
-                    body.child(
-                        div()
-                            .h(px(230.))
-                            .w_full()
-                            .border_t_1()
-                            .border_color(rgb(0x303030))
-                            .child(terminal.clone()),
+                    .when_some(
+                        self.terminal.as_ref().filter(|_| self.terminal_open),
+                        |body, terminal| {
+                            body.child(
+                                div()
+                                    .h(px(257.))
+                                    .w_full()
+                                    .min_h_0()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .border_t_1()
+                                    .border_color(rgb(0x303030))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .h(px(28.))
+                                            .px_2()
+                                            .border_b_1()
+                                            .border_color(rgb(0x303030))
+                                            .child(
+                                                div().flex_1().text_size(px(11.)).child("Terminal"),
+                                            )
+                                            .child(
+                                                control("hide-terminal").p_1().child("×").on_click(
+                                                    cx.listener(|this, _, window, cx| {
+                                                        this.toggle_terminal(window, cx)
+                                                    }),
+                                                ),
+                                            ),
+                                    )
+                                    .child(div().flex_1().min_h_0().child(terminal.clone())),
+                            )
+                        },
                     )
-                },
+                    .child(self.footer(cx)),
             )
     }
 }
 
 fn message_row(role: &str, text: String) -> Div {
-    div()
-        .p_3()
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(0x313131))
-        .child(
-            div()
-                .text_sm()
-                .text_color(rgb(0xb0b0b0))
-                .child(role.to_owned()),
-        )
-        .child(div().pt_1().child(text))
+    div().w_full().px_4().py_2().child(
+        div()
+            .max_w(px(800.))
+            .w_full()
+            .mx_auto()
+            .p_3()
+            .rounded_md()
+            .when(role == "You", |row| row.bg(rgb(0x222222)))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(0xa1a1a1))
+                    .child(role.to_owned()),
+            )
+            .child(
+                div()
+                    .pt_1()
+                    .line_height(px(20.))
+                    .text_size(px(14.))
+                    .child(text),
+            ),
+    )
 }
 
 fn control(id: impl Into<ElementId>) -> Stateful<Div> {
     div()
         .id(id)
+        .role(Role::Button)
         .px_3()
         .py_2()
         .rounded_md()

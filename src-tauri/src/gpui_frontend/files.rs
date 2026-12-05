@@ -1,71 +1,291 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
     div, img, point, prelude::*, px, rgb, size, Bounds, Context, Div, Entity, ImgResourceLoader,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, RenderImage, ScrollWheelEvent,
-    Size, Window,
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, PromptLevel, RenderImage,
+    ScrollWheelEvent, Size, Window,
 };
 
-use super::{control, Workspace};
+use super::{control, input::Input, navigation::project_name, Workspace};
 use crate::fs::{self, DirEntry};
+use tauri_plugin_opener::OpenerExt;
 
 #[derive(Default)]
 pub(super) struct Files {
     pub(super) visible: bool,
-    directory: String,
-    entries: Vec<DirEntry>,
-    preview_path: Option<String>,
-    content: Option<String>,
-    image: Option<Entity<Image>>,
+    root: Option<String>,
+    folders: HashMap<String, Vec<DirEntry>>,
+    expanded: HashSet<String>,
+    tabs: Vec<FileTab>,
+    active: Option<String>,
+}
+
+struct FileTab {
+    path: String,
+    content: FileContent,
+}
+
+enum FileContent {
+    Loading,
+    Error(String),
+    Image(Option<Entity<Image>>),
+    Text {
+        input: Entity<Input>,
+        saved: String,
+        crlf: bool,
+        saving: bool,
+    },
+}
+
+impl FileTab {
+    fn dirty(&self, cx: &gpui::App) -> bool {
+        matches!(&self.content, FileContent::Text { input, saved, .. } if input.read(cx).text() != saved)
+    }
 }
 
 impl Files {
     pub(super) fn close(&mut self) {
         self.visible = false;
-        if self.image.take().is_some() {
-            self.preview_path = None;
+        for tab in &mut self.tabs {
+            if let FileContent::Image(image) = &mut tab.content {
+                *image = None;
+            }
         }
+    }
+
+    fn active(&self) -> Option<&FileTab> {
+        let path = self.active.as_ref()?;
+        self.tabs.iter().find(|tab| &tab.path == path)
     }
 }
 
 impl Workspace {
-    pub(super) fn toggle_files(&mut self, cx: &mut Context<Self>) {
-        self.files.visible = !self.files.visible;
-        if self.files.visible {
-            self.show_notes = false;
-            self.beside = false;
-            if self.files.directory.is_empty() {
-                self.list_directory(self.project.clone(), cx);
-            }
-        } else {
-            self.files.close();
+    pub(super) fn ensure_directory(&mut self, cx: &mut Context<Self>) {
+        if self.files.root.as_ref() != Some(&self.project) {
+            self.files.root = Some(self.project.clone());
+            self.load_folder(self.project.clone(), cx);
         }
-        cx.notify();
     }
 
-    fn list_directory(&mut self, path: String, cx: &mut Context<Self>) {
-        self.files.directory = path.clone();
-        self.files.entries.clear();
-        self.files.preview_path = None;
-        self.files.content = None;
-        self.files.image = None;
+    fn load_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        let project = self.project.clone();
         self.request(
             move |_| Ok((fs::list_dir(path.clone())?, path)),
-            |this, (entries, path), _| {
-                if this.files.directory == path {
-                    this.files.entries =
-                        entries.into_iter().filter(|entry| !entry.ignored).collect();
+            move |this, (entries, path), _| {
+                if let Some(files) = this.project_files_mut(&project) {
+                    files.folders.insert(
+                        path,
+                        entries.into_iter().filter(|entry| !entry.ignored).collect(),
+                    );
                 }
             },
             cx,
         );
     }
 
-    fn open_file(&mut self, path: String, cx: &mut Context<Self>) {
-        self.files.preview_path = Some(path.clone());
-        self.files.content = None;
-        self.files.image = None;
+    fn toggle_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        if !self.files.expanded.remove(&path) {
+            self.files.expanded.insert(path.clone());
+            if !self.files.folders.contains_key(&path) {
+                self.load_folder(path, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn file_tree(&self, cx: &mut Context<Self>) -> Div {
+        let mut rows = Vec::new();
+        if let Some(root) = self.files.root.as_deref() {
+            self.file_rows(root, 0, &mut rows, cx);
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .flex()
+                    .h(px(30.))
+                    .items_center()
+                    .px_2()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(rgb(0x9b9b9b))
+                            .child(project_name(&self.project)),
+                    )
+                    .child(
+                        control("refresh-files")
+                            .p_1()
+                            .child("Refresh")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.files.folders.clear();
+                                let paths: Vec<_> = this.files.expanded.iter().cloned().collect();
+                                this.load_folder(this.project.clone(), cx);
+                                for path in paths {
+                                    this.load_folder(path, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        control("reveal-root")
+                            .p_1()
+                            .child("Reveal")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reveal_file(this.project.clone(), cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("project-files")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .pb_2()
+                    .children(rows),
+            )
+    }
+
+    fn file_rows(
+        &self,
+        folder: &str,
+        depth: usize,
+        rows: &mut Vec<gpui::Stateful<Div>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entries) = self.files.folders.get(folder) else {
+            return;
+        };
+        for entry in entries {
+            let is_open = self.files.expanded.contains(&entry.path);
+            let path = entry.path.clone();
+            let reveal = path.clone();
+            let is_dir = entry.is_dir;
+            let icon = if is_dir {
+                if is_open {
+                    "⌄"
+                } else {
+                    "›"
+                }
+            } else {
+                "·"
+            };
+            rows.push(
+                control(format!("tree-{}", entry.path))
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded_none()
+                    .pl(px((depth * 13 + 11) as f32))
+                    .pr_2()
+                    .py_1()
+                    .text_size(px(12.))
+                    .when(
+                        self.files.visible && self.files.active.as_ref() == Some(&path),
+                        |row| row.bg(rgb(0x282828)),
+                    )
+                    .child(div().w(px(12.)).text_color(rgb(0x929292)).child(icon))
+                    .child(div().truncate().flex_1().child(entry.name.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if is_dir {
+                            this.toggle_folder(path.clone(), cx);
+                        } else {
+                            this.open_file(path.clone(), cx);
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, _, cx| {
+                            this.file_context = Some(reveal.clone());
+                            cx.notify();
+                        }),
+                    ),
+            );
+            if is_dir && is_open {
+                self.file_rows(&entry.path, depth + 1, rows, cx);
+            }
+        }
+    }
+
+    fn reveal_file(&mut self, path: String, cx: &mut Context<Self>) {
+        self.file_context = None;
+        self.request(
+            move |_| tauri::async_runtime::block_on(fs::reveal_path(path)),
+            |_, (), _| {},
+            cx,
+        );
+    }
+
+    pub(super) fn file_context_menu(&self, cx: &mut Context<Self>) -> Div {
+        let Some(path) = self.file_context.clone() else {
+            return div();
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .border_b_1()
+            .border_color(rgb(0x303030))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .child(project_name(&path)),
+            )
+            .child(
+                control("reveal-context")
+                    .p_1()
+                    .child("Reveal in File Explorer")
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.reveal_file(path.clone(), cx)),
+                    ),
+            )
+            .child(
+                control("dismiss-file-menu")
+                    .p_1()
+                    .child("×")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.file_context = None;
+                        cx.notify();
+                    })),
+            )
+    }
+
+    pub(super) fn open_file(&mut self, path: String, cx: &mut Context<Self>) {
+        self.show_notes = false;
+        self.beside = false;
+        self.nav.close_overlays();
+        self.settings_open = false;
+        self.current_diff = None;
+        self.files.visible = true;
+        self.files.active = Some(path.clone());
+        for tab in self.files.tabs.iter_mut().filter(|tab| tab.path != path) {
+            if let FileContent::Image(image) = &mut tab.content {
+                *image = None;
+            }
+        }
+        let current = self.files.tabs.iter_mut().find(|tab| tab.path == path);
+        if let Some(current) = current {
+            if let FileContent::Image(image) = &mut current.content {
+                if image.is_none() {
+                    *image = Some(cx.new(|cx| Image::new(PathBuf::from(&path), cx)));
+                }
+            }
+            cx.notify();
+            return;
+        }
         let extension = Path::new(&path).extension().and_then(|ext| ext.to_str());
         if extension.is_some_and(|ext| {
             matches!(
@@ -73,133 +293,297 @@ impl Workspace {
                 "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg"
             )
         }) {
-            self.files.image = Some(cx.new(|cx| Image::new(PathBuf::from(path), cx)));
+            let image = cx.new(|cx| Image::new(PathBuf::from(&path), cx));
+            self.files.tabs.push(FileTab {
+                path,
+                content: FileContent::Image(Some(image)),
+            });
             cx.notify();
-        } else {
-            self.request(
-                move |_| {
-                    let content = tauri::async_runtime::block_on(fs::read_text_file(path.clone()));
-                    Ok((path, content))
-                },
-                |this, (path, content), _| {
-                    if this.files.preview_path.as_ref() == Some(&path) {
-                        match content {
-                            Ok(content) => this.files.content = Some(content),
-                            Err(error) => this.error = Some(error),
-                        }
+            return;
+        }
+        self.files.tabs.push(FileTab {
+            path: path.clone(),
+            content: FileContent::Loading,
+        });
+        let project = self.project.clone();
+        self.request(
+            move |_| {
+                let content = tauri::async_runtime::block_on(fs::read_text_file(path.clone()));
+                Ok((path, content))
+            },
+            move |this, (path, content), cx| {
+                if let Some(files) = this.project_files_mut(&project) {
+                    if let Some(tab) = files.tabs.iter_mut().find(|tab| tab.path == path) {
+                        tab.content = match content {
+                            Ok(content) => {
+                                let crlf = content.contains("\r\n")
+                                    && !content.replace("\r\n", "").contains('\n');
+                                let saved = if crlf {
+                                    content.replace("\r\n", "\n")
+                                } else {
+                                    content
+                                };
+                                let input = cx.new(|cx| Input::new(saved.clone(), cx));
+                                cx.observe(&input, |_, _, cx| cx.notify()).detach();
+                                FileContent::Text {
+                                    input,
+                                    saved,
+                                    crlf,
+                                    saving: false,
+                                }
+                            }
+                            Err(error) => FileContent::Error(error),
+                        };
                     }
-                },
-                cx,
-            );
+                }
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn request_close_file(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.files.tabs.iter().find(|tab| tab.path == path) else {
+            return;
+        };
+        if !tab.dirty(cx) {
+            self.close_file(path, cx);
+            return;
+        }
+        let project = self.project.clone();
+        let path = path.to_owned();
+        let prompt = window.prompt(
+            PromptLevel::Warning,
+            "Discard unsaved changes?",
+            Some(&project_name(&path)),
+            &["Cancel", "Discard"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if matches!(prompt.await, Ok(1)) {
+                let _ = this.update(cx, |this, cx| {
+                    if this.project == project {
+                        this.close_file(&path, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn close_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(index) = self.files.tabs.iter().position(|tab| tab.path == path) else {
+            return;
+        };
+        self.files.tabs.remove(index);
+        if self.files.active.as_deref() == Some(path) {
+            self.files.active = None;
+            if let Some(tab) = self
+                .files
+                .tabs
+                .get(index)
+                .or_else(|| self.files.tabs.last())
+            {
+                self.open_file(tab.path.clone(), cx);
+            } else {
+                self.files.close();
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_active_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.files.active.clone() {
+            self.request_close_file(&path, window, cx);
         }
     }
 
-    pub(super) fn files_view(&self, cx: &mut Context<Self>) -> Div {
-        let parent = (self.files.directory != self.project)
-            .then(|| {
-                Path::new(&self.files.directory)
-                    .parent()
-                    .map(fs::path_to_js)
-            })
-            .flatten();
-        let rows = self.files.entries.iter().enumerate().map(|(index, entry)| {
-            let path = entry.path.clone();
-            let directory = entry.is_dir;
-            control(("file", index))
-                .w_full()
-                .truncate()
-                .child(if directory {
-                    format!("{}/", entry.name)
-                } else {
-                    entry.name.clone()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if directory {
-                        this.list_directory(path.clone(), cx);
-                    } else {
-                        this.open_file(path.clone(), cx);
+    pub(super) fn save_file(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.files.active.clone() else {
+            return;
+        };
+        let Some(tab) = self.files.tabs.iter_mut().find(|tab| tab.path == path) else {
+            return;
+        };
+        let FileContent::Text {
+            input,
+            saved,
+            crlf,
+            saving,
+        } = &mut tab.content
+        else {
+            return;
+        };
+        let edited = input.read(cx).text().to_owned();
+        if *saving || *saved == edited {
+            return;
+        }
+        *saving = true;
+        let project = self.project.clone();
+        let old = if *crlf {
+            saved.replace('\n', "\r\n")
+        } else {
+            saved.clone()
+        };
+        let new = if *crlf {
+            edited.replace('\n', "\r\n")
+        } else {
+            edited.clone()
+        };
+        self.request(
+            move |_| {
+                let result = tauri::async_runtime::block_on(async {
+                    if fs::read_text_file(path.clone()).await? != old {
+                        return Err(
+                            "This file changed on disk. The editor still has your unsaved changes."
+                                .into(),
+                        );
                     }
-                }))
-        });
-        let path = self
-            .files
-            .preview_path
-            .as_ref()
-            .unwrap_or(&self.files.directory)
-            .clone();
-        let reveal = control("reveal-file")
-            .child("Reveal in File Explorer")
-            .on_click(cx.listener(move |this, _, _, cx| {
-                let path = path.clone();
-                this.request(
-                    move |_| tauri::async_runtime::block_on(fs::reveal_path(path)),
-                    |_, (), _| {},
-                    cx,
-                );
-            }));
+                    fs::write_text_file(path.clone(), new).await
+                });
+                Ok((path, result))
+            },
+            move |this, (path, result), _| {
+                if let Some(files) = this.project_files_mut(&project) {
+                    if let Some(tab) = files.tabs.iter_mut().find(|tab| tab.path == path) {
+                        if let FileContent::Text { saved, saving, .. } = &mut tab.content {
+                            *saving = false;
+                            if result.is_ok() {
+                                *saved = edited;
+                            }
+                        }
+                    }
+                }
+                if let Err(error) = result {
+                    this.error = Some(error);
+                }
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn files_view(&self, cx: &mut Context<Self>) -> Div {
+        let Some(tab) = self.files.active() else {
+            return div();
+        };
+        let path = tab.path.clone();
+        let ext_path = path.clone();
         div()
             .size_full()
             .flex()
+            .flex_col()
             .min_h_0()
             .child(
                 div()
-                    .id("files")
-                    .overflow_y_scroll()
-                    .w(px(215.))
-                    .flex_shrink_0()
-                    .p_2()
-                    .border_r_1()
+                    .id("editor-tabs")
+                    .h(px(33.))
+                    .flex()
+                    .items_center()
+                    .overflow_x_scroll()
+                    .border_b_1()
                     .border_color(rgb(0x303030))
-                    .when_some(parent, |view, parent| {
-                        view.child(control("parent-folder").child("Parent folder").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.list_directory(parent.clone(), cx)
-                            }),
-                        ))
-                    })
-                    .children(rows),
+                    .children(self.files.tabs.iter().map(|entry| {
+                        let select = entry.path.clone();
+                        let close = entry.path.clone();
+                        let active = entry.path == path;
+                        let name = if entry.dirty(cx) {
+                            format!("{} •", project_name(&entry.path))
+                        } else {
+                            project_name(&entry.path)
+                        };
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .h_full()
+                            .when(active, |row| row.bg(rgb(0x252525)))
+                            .child(
+                                control(format!("editor-{select}"))
+                                    .py_1()
+                                    .truncate()
+                                    .max_w(px(190.))
+                                    .text_size(px(12.))
+                                    .child(name)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_file(select.clone(), cx)
+                                    })),
+                            )
+                            .child(
+                                control(format!("close-editor-{close}"))
+                                    .py_1()
+                                    .px_2()
+                                    .child("×")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.request_close_file(&close, window, cx)
+                                    })),
+                            )
+                    })),
             )
             .child(
                 div()
-                    .min_w_0()
-                    .min_h_0()
-                    .flex_1()
                     .flex()
-                    .flex_col()
+                    .items_center()
+                    .px_3()
+                    .gap_2()
+                    .h(px(32.))
                     .child(
                         div()
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div().min_w_0().truncate().child(
-                                    self.files
-                                        .preview_path
-                                        .clone()
-                                        .unwrap_or_else(|| self.files.directory.clone()),
-                                ),
-                            )
-                            .child(reveal),
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(rgb(0x999999))
+                            .child(path.clone()),
                     )
-                    .when_some(self.files.image.as_ref(), |view, image| {
-                        view.child(div().flex_1().min_h_0().child(image.clone()))
-                    })
-                    .when_some(self.files.content.as_ref(), |view, content| {
-                        view.child(
-                            div()
-                                .id("text-preview")
-                                .overflow_scroll()
-                                .flex_1()
-                                .min_h_0()
-                                .p_3()
-                                .font_family("Cascadia Mono")
-                                .text_sm()
-                                .whitespace_nowrap()
-                                .child(content.clone()),
+                    .child(control("editor-reveal").p_1().child("Reveal").on_click(
+                        cx.listener(move |this, _, _, cx| this.reveal_file(path.clone(), cx)),
+                    ))
+                    .when(tab.dirty(cx), |row| {
+                        row.child(
+                            control("editor-save")
+                                .p_1()
+                                .child("Save")
+                                .on_click(cx.listener(|this, _, _, cx| this.save_file(cx))),
                         )
                     }),
             )
+            .child(match &tab.content {
+                FileContent::Image(image) => {
+                    div().flex_1().min_h_0().children(image.iter().cloned())
+                }
+                FileContent::Text { input, .. } => div().flex_1().min_h_0().child(
+                    div()
+                        .id("file-editor")
+                        .size_full()
+                        .overflow_scroll()
+                        .px_3()
+                        .py_2()
+                        .font_family("Consolas")
+                        .child(input.clone()),
+                ),
+                FileContent::Loading => {
+                    div().p_4().text_color(rgb(0x999999)).child("Loading file…")
+                }
+                FileContent::Error(error) => div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .p_4()
+                    .gap_2()
+                    .child(error.clone())
+                    .child(
+                        control("open-file-externally")
+                            .child("Open externally")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Err(error) =
+                                    this.backend.opener().open_path(&ext_path, None::<&str>)
+                                {
+                                    this.error = Some(error.to_string());
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            })
     }
 }
 

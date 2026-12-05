@@ -43,8 +43,8 @@ impl Input {
         cx.notify();
     }
 
-    pub(super) fn focus(&self, window: &mut Window, cx: &mut App) {
-        self.focus.focus(window, cx);
+    pub(super) fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
     }
 
     fn selection(&self) -> Range<usize> {
@@ -327,7 +327,7 @@ impl Render for Input {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.focus(window, cx);
+                    this.focus.focus(window, cx);
                     this.move_to(this.hit(event.position), event.modifiers.shift);
                     cx.notify();
                 }),

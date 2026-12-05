@@ -1,0 +1,959 @@
+use std::{collections::HashMap, path::Path};
+
+use gpui::{actions, div, prelude::*, px, rgb, App, Context, Div, Entity, KeyBinding, Window};
+use serde::Deserialize;
+use serde_json::Value;
+use tauri::Manager;
+
+use super::{control, files::Files, input::Input, terminal::Terminal, Workspace};
+use crate::fs::{self, ProjectFile};
+use crate::session_store::{self, SessionSearchHit, SessionSearchOptions, SessionSummary};
+
+actions!(
+    polycode,
+    [
+        NewTab,
+        CloseTab,
+        ToggleSidebar,
+        ToggleTerminal,
+        Search,
+        FindFile,
+        SaveFile,
+        Back
+    ]
+);
+
+pub(super) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-t", NewTab, Some("PolyCode")),
+        KeyBinding::new("ctrl-w", CloseTab, Some("PolyCode")),
+        KeyBinding::new("ctrl-b", ToggleSidebar, Some("PolyCode")),
+        KeyBinding::new("ctrl-j", ToggleTerminal, Some("PolyCode")),
+        KeyBinding::new("ctrl-k", Search, Some("PolyCode")),
+        KeyBinding::new("ctrl-p", FindFile, Some("PolyCode")),
+        KeyBinding::new("ctrl-s", SaveFile, Some("PolyCode")),
+        KeyBinding::new("escape", Back, Some("PolyCode")),
+    ]);
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Sidebar {
+    #[default]
+    Sessions,
+    Files,
+    Changes,
+}
+
+struct OpenTab {
+    project: String,
+    id: String,
+    title: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Snapshot {
+    #[serde(default)]
+    tabs: Vec<SnapshotTab>,
+    #[serde(default)]
+    sessions: Vec<SnapshotSession>,
+    #[serde(default)]
+    active_tab_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotTab {
+    id: String,
+    focused_id: String,
+}
+
+#[derive(Deserialize)]
+struct SnapshotSession {
+    id: String,
+    cwd: String,
+    title: String,
+}
+
+#[derive(Default)]
+pub(super) struct ProjectSurfaces {
+    files: Files,
+    terminal: Option<Entity<Terminal>>,
+    terminal_open: bool,
+    sidebar: Sidebar,
+}
+
+pub(super) struct Navigation {
+    tabs: Vec<OpenTab>,
+    pub(super) projects: Vec<String>,
+    project_sessions: HashMap<String, String>,
+    pub(super) sidebar: Sidebar,
+    pub(super) sidebar_open: bool,
+    project_menu: bool,
+    session_menu: Option<String>,
+    pub(super) projects_state: HashMap<String, ProjectSurfaces>,
+    pub(super) search: Option<SearchView>,
+}
+
+pub(super) struct SearchView {
+    pub(super) input: Entity<Input>,
+    hits: Vec<SessionSearchHit>,
+    files: Option<Vec<ProjectFile>>,
+    request: u64,
+    submitted: bool,
+}
+
+impl Navigation {
+    pub(super) fn new() -> Self {
+        Self {
+            tabs: Vec::new(),
+            projects: Vec::new(),
+            project_sessions: HashMap::new(),
+            sidebar: Sidebar::Sessions,
+            sidebar_open: true,
+            project_menu: false,
+            session_menu: None,
+            projects_state: HashMap::new(),
+            search: None,
+        }
+    }
+
+    pub(super) fn restore(&mut self, snapshot: &Value) -> Option<String> {
+        let snapshot: Snapshot = serde_json::from_value(snapshot.clone()).ok()?;
+        let mut active = None;
+        for tab in snapshot.tabs {
+            let Some(session) = snapshot
+                .sessions
+                .iter()
+                .find(|session| session.id == tab.focused_id)
+            else {
+                continue;
+            };
+            self.remember_project(&session.cwd);
+            self.ensure_tab(&session.cwd, &session.id, Some(&session.title));
+            if tab.id == snapshot.active_tab_id {
+                active = Some(session.id.clone());
+            }
+        }
+        active
+    }
+
+    pub(super) fn remember_project(&mut self, project: &str) {
+        if !self
+            .projects
+            .iter()
+            .any(|path| path.eq_ignore_ascii_case(project))
+        {
+            self.projects.push(project.to_owned());
+        }
+    }
+
+    pub(super) fn ensure_tab(&mut self, project: &str, id: &str, title: Option<&str>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+            if let Some(title) = title {
+                tab.title = title.to_owned();
+            }
+            return;
+        }
+        self.tabs.push(OpenTab {
+            project: project.to_owned(),
+            id: id.to_owned(),
+            title: title.unwrap_or("Session").to_owned(),
+        });
+    }
+
+    pub(super) fn refresh_titles(&mut self, project: &str, sessions: &[SessionSummary]) {
+        for tab in self.tabs.iter_mut().filter(|tab| tab.project == project) {
+            if let Some(session) = sessions.iter().find(|session| session.id == tab.id) {
+                tab.title.clone_from(&session.title);
+            }
+        }
+    }
+
+    pub(super) fn set_title(&mut self, id: &str, title: &str) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.title = title.to_owned();
+        }
+    }
+
+    pub(super) fn first_session(&self, project: &str) -> Option<String> {
+        self.tabs
+            .iter()
+            .find(|tab| tab.project == project)
+            .map(|tab| tab.id.clone())
+    }
+
+    pub(super) fn remember_active(&mut self, project: &str, active: Option<&str>) {
+        if let Some(active) = active {
+            self.project_sessions
+                .insert(project.to_owned(), active.to_owned());
+        } else {
+            self.project_sessions.remove(project);
+        }
+    }
+
+    pub(super) fn last_session(&self, project: &str) -> Option<String> {
+        self.project_sessions.get(project).cloned()
+    }
+
+    pub(super) fn close_overlays(&mut self) {
+        self.search = None;
+        self.project_menu = false;
+        self.session_menu = None;
+    }
+}
+
+impl Workspace {
+    pub(super) fn project_files_mut(&mut self, project: &str) -> Option<&mut Files> {
+        if self.project == project {
+            Some(&mut self.files)
+        } else {
+            self.nav
+                .projects_state
+                .get_mut(project)
+                .map(|state| &mut state.files)
+        }
+    }
+
+    pub(super) fn switch_project_surfaces(&mut self, project: &str, cx: &mut Context<Self>) {
+        let previous = ProjectSurfaces {
+            files: std::mem::take(&mut self.files),
+            terminal: self.terminal.take(),
+            terminal_open: self.terminal_open,
+            sidebar: self.nav.sidebar,
+        };
+        let next = self.nav.projects_state.remove(project).unwrap_or_default();
+        self.nav
+            .projects_state
+            .insert(self.project.clone(), previous);
+        self.files = next.files;
+        self.terminal = next.terminal;
+        self.terminal_open = next.terminal_open;
+        self.nav.sidebar = next.sidebar;
+        self.current_diff = None;
+        self.file_context = None;
+        if self.nav.sidebar == Sidebar::Changes {
+            self.load_changes(project.to_owned(), cx);
+        }
+    }
+
+    fn close_session_tab(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(index) = self.nav.tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        self.nav.tabs.remove(index);
+        if !self.turns.contains_key(id) && !self.saving_sessions.contains(id) {
+            self.session_cache.remove(id);
+            self.transcript_lists.remove(id);
+        }
+        if self.requested_session.as_deref() == Some(id) {
+            let neighbor = self.nav.tabs[index..]
+                .iter()
+                .chain(self.nav.tabs[..index].iter().rev())
+                .find(|tab| tab.project == self.project)
+                .map(|tab| tab.id.clone());
+            if let Some(neighbor) = neighbor {
+                self.open_session(neighbor, cx);
+            } else {
+                self.session = None;
+                self.requested_session = None;
+                self.beside = false;
+            }
+        }
+        cx.notify();
+    }
+
+    fn switch_sidebar(&mut self, sidebar: Sidebar, cx: &mut Context<Self>) {
+        self.nav.sidebar = sidebar;
+        if sidebar == Sidebar::Files {
+            self.ensure_directory(cx);
+        }
+        if sidebar == Sidebar::Changes {
+            self.load_changes(self.project.clone(), cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self
+            .nav
+            .search
+            .as_ref()
+            .is_some_and(|search| search.files.is_none())
+        {
+            self.nav.search = Some(SearchView {
+                input: cx.new(|cx| Input::new(String::new(), cx)),
+                hits: Vec::new(),
+                files: None,
+                request: 0,
+                submitted: false,
+            });
+        }
+        if let Some(search) = &self.nav.search {
+            search.input.read(cx).focus_handle().focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_file_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.nav.close_overlays();
+        let input = cx.new(|cx| Input::new(String::new(), cx));
+        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        input.read(cx).focus_handle().focus(window, cx);
+        self.nav.search = Some(SearchView {
+            input: input.clone(),
+            hits: Vec::new(),
+            files: Some(Vec::new()),
+            request: 0,
+            submitted: false,
+        });
+        let project = self.project.clone();
+        self.request(
+            move |_| fs::list_project_files_sync(&project),
+            move |this, files, _| {
+                if let Some(search) = this
+                    .nav
+                    .search
+                    .as_mut()
+                    .filter(|search| search.input == input)
+                {
+                    search.files = Some(files);
+                    search.submitted = true;
+                }
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn search_sessions(&mut self, cx: &mut Context<Self>) {
+        let Some(search) = self.nav.search.as_mut() else {
+            return;
+        };
+        let query = search.input.read(cx).text().trim().to_owned();
+        if query.is_empty() {
+            return;
+        }
+        search.request += 1;
+        let request = search.request;
+        let input = search.input.clone();
+        self.request(
+            move |app| {
+                session_store::session_search(
+                    app.state(),
+                    SessionSearchOptions {
+                        query,
+                        cwd: None,
+                        include_archived: false,
+                    },
+                )
+            },
+            move |this, result, _| {
+                if let Some(search) = this.nav.search.as_mut() {
+                    if search.request == request && search.input == input {
+                        search.hits = result.hits;
+                        search.submitted = true;
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn search_view(&self, cx: &mut Context<Self>) -> Div {
+        let Some(search) = &self.nav.search else {
+            return div();
+        };
+        let query = search.input.read(cx).text().trim().to_ascii_lowercase();
+        let file_picker = search.files.is_some();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_lg().flex_1().child(if file_picker {
+                        "Open file"
+                    } else {
+                        "Search sessions"
+                    }))
+                    .child(control("close-search").child("Close").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.nav.close_overlays();
+                            cx.notify();
+                        },
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .p_2()
+                            .rounded_md()
+                            .bg(rgb(0x242424))
+                            .child(search.input.clone()),
+                    )
+                    .when(!file_picker, |row| {
+                        row.child(
+                            control("run-search")
+                                .child("Search")
+                                .on_click(cx.listener(|this, _, _, cx| this.search_sessions(cx))),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("search-results")
+                    .overflow_y_scroll()
+                    .flex_1()
+                    .min_h_0()
+                    .when(
+                        !file_picker && search.submitted && search.hits.is_empty(),
+                        |view| {
+                            view.child(
+                                div()
+                                    .p_3()
+                                    .text_color(rgb(0x999999))
+                                    .child("No matching sessions"),
+                            )
+                        },
+                    )
+                    .when_some(search.files.as_ref(), |view, files| {
+                        let mut matches = files
+                            .iter()
+                            .filter(|file| file.relative.to_ascii_lowercase().contains(&query))
+                            .peekable();
+                        view.when(matches.peek().is_none(), |view| {
+                            view.child(div().p_3().child(if search.submitted {
+                                "No matching files"
+                            } else {
+                                "Indexing files…"
+                            }))
+                        })
+                        .children(matches.take(150).enumerate().map(|(index, file)| {
+                            let path = file.path.clone();
+                            control(("quick-file", index))
+                                .w_full()
+                                .truncate()
+                                .child(file.relative.clone())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_file(path.clone(), cx)
+                                }))
+                        }))
+                    })
+                    .children(search.hits.iter().enumerate().map(|(index, hit)| {
+                        let id = hit.session_id.clone();
+                        let project = hit.cwd.clone();
+                        control(("search-hit", index))
+                            .w_full()
+                            .child(div().truncate().child(hit.title.clone()))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(0x999999))
+                                    .truncate()
+                                    .child(hit.preview.clone()),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.project == project {
+                                    this.open_session(id.clone(), cx);
+                                } else {
+                                    this.open_project(project.clone(), Some(id.clone()), cx);
+                                }
+                            }))
+                    })),
+            )
+    }
+
+    pub(super) fn title_tabs(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .h(px(40.))
+            .w_full()
+            .border_b_1()
+            .border_color(rgb(0x2b2b2b))
+            .when(!self.nav.sidebar_open, |row| {
+                row.child(
+                    control("show-sidebar")
+                        .child("Sidebar")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.nav.sidebar_open = true;
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .id("title-tabs")
+                    .flex()
+                    .min_w_0()
+                    .flex_1()
+                    .h_full()
+                    .overflow_x_scroll()
+                    .items_center()
+                    .children(
+                        self.nav
+                            .tabs
+                            .iter()
+                            .filter(|tab| tab.project == self.project)
+                            .map(|tab| {
+                                let select = tab.id.clone();
+                                let close = tab.id.clone();
+                                let active = self.requested_session.as_ref() == Some(&tab.id)
+                                    && !self.files.visible;
+                                let running = self.turns.contains_key(&tab.id);
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .h(px(32.))
+                                    .w(px(166.))
+                                    .flex_shrink_0()
+                                    .mx_0p5()
+                                    .rounded_md()
+                                    .when(active, |item| item.bg(rgb(0x282828)))
+                                    .child(
+                                        control(format!("title-tab-{}", tab.id))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .p_1p5()
+                                            .child(div().truncate().text_size(px(12.)).child(
+                                                if running {
+                                                    format!("• {}", tab.title)
+                                                } else {
+                                                    tab.title.clone()
+                                                },
+                                            ))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_session(select.clone(), cx)
+                                            })),
+                                    )
+                                    .child(
+                                        control(format!("title-close-{}", tab.id))
+                                            .p_1p5()
+                                            .child("×")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.close_session_tab(&close, cx)
+                                            })),
+                                    )
+                            }),
+                    )
+                    .child(
+                        control("new-tab")
+                            .flex_shrink_0()
+                            .px_2()
+                            .child("+")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.new_session(cx);
+                                this.composer.read(cx).focus_handle().focus(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                control("title-notes")
+                    .child("Notes")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_notes(cx))),
+            )
+            .child(
+                control("title-prefs")
+                    .child("Settings")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+            )
+    }
+
+    pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let tabs = [
+            (Sidebar::Sessions, "Sessions"),
+            (Sidebar::Files, "Files"),
+            (Sidebar::Changes, "Changes"),
+        ];
+        div()
+            .w(px(248.))
+            .flex_shrink_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .bg(rgb(0x151515))
+            .border_r_1()
+            .border_color(rgb(0x2b2b2b))
+            .child(
+                div().h(px(40.)).flex().items_center().px_2().child(
+                    control("hide-sidebar")
+                        .px_2()
+                        .child("Sidebar")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.nav.sidebar_open = false;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .child(
+                control("sidebar-search")
+                    .mx_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child("Search")
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(0x757575))
+                            .child("Ctrl+K"),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx))),
+            )
+            .child(
+                control("sidebar-notes")
+                    .mx_2()
+                    .child("Notes")
+                    .when(self.show_notes || self.beside, |item| {
+                        item.bg(rgb(0x282828))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.open_notes(cx))),
+            )
+            .child(
+                div().py_2().px_2().child(
+                    control("project-select")
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .bg(rgb(0x202020))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(project_name(&self.project)),
+                        )
+                        .child("⌄")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.nav.project_menu = !this.nav.project_menu;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .when(self.nav.project_menu, |view| {
+                view.child(self.project_menu(cx))
+            })
+            .child(
+                div()
+                    .h(px(36.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(rgb(0x2b2b2b))
+                    .children(tabs.into_iter().map(|(tab, label)| {
+                        control(label)
+                            .flex_1()
+                            .justify_center()
+                            .flex()
+                            .py_1()
+                            .px_1()
+                            .text_size(px(12.))
+                            .when(self.nav.sidebar == tab, |item| item.bg(rgb(0x282828)))
+                            .child(label)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.switch_sidebar(tab, cx)),
+                            )
+                    })),
+            )
+            .child(match self.nav.sidebar {
+                Sidebar::Sessions => self.sidebar_sessions(cx),
+                Sidebar::Files => self.file_tree(cx),
+                Sidebar::Changes => self.changes_tree(cx),
+            })
+    }
+
+    fn project_menu(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        div()
+            .id("projects")
+            .mx_2()
+            .max_h(px(160.))
+            .overflow_y_scroll()
+            .pb_1()
+            .children(
+                self.nav
+                    .projects
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(index, path)| {
+                        control(("project", index))
+                            .w_full()
+                            .truncate()
+                            .child(project_name(&path))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_project(path.clone(), None, cx)
+                            }))
+                    }),
+            )
+            .child(
+                control("open-project")
+                    .w_full()
+                    .child("Open project…")
+                    .on_click(cx.listener(|this, _, _, cx| this.choose_project(cx))),
+            )
+    }
+
+    fn sidebar_sessions(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                div().px_2().py_1().child(
+                    control("new-session")
+                        .w_full()
+                        .child("+ New session")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.new_session(cx);
+                            this.composer.read(cx).focus_handle().focus(window, cx);
+                        })),
+                ),
+            )
+            .child(
+                div()
+                    .id("sessions")
+                    .px_2()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(
+                        self.sessions
+                            .iter()
+                            .filter(|session| session.pinned)
+                            .chain(self.sessions.iter().filter(|session| !session.pinned))
+                            .map(|session| {
+                                let id = session.id.clone();
+                                let provider = provider_name(&session.harness);
+                                let menu_id = id.clone();
+                                let show_menu = self.nav.session_menu.as_ref() == Some(&id);
+                                let pinned = session.pinned;
+                                let busy = self.turns.contains_key(&id)
+                                    || self.saving_sessions.contains(&id);
+                                let row = control(format!("sidebar-session-{id}"))
+                                    .w_full()
+                                    .py_1p5()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(self.requested_session.as_ref() == Some(&id), |item| {
+                                        item.bg(rgb(0x262626))
+                                    })
+                                    .child(
+                                        div().text_size(px(11.)).text_color(rgb(0x888888)).child(
+                                            if busy {
+                                                "•".into()
+                                            } else {
+                                                provider.chars().next().unwrap_or('·').to_string()
+                                            },
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(13.))
+                                            .child(session.title.clone()),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_session(id.clone(), cx)
+                                    }));
+                                div()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .child(row.flex_1().min_w_0())
+                                            .child(
+                                                control(format!("session-menu-{menu_id}"))
+                                                    .p_1()
+                                                    .child("⋯")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.nav.session_menu =
+                                                                (this.nav.session_menu.as_ref()
+                                                                    != Some(&menu_id))
+                                                                .then(|| menu_id.clone());
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .when(show_menu, |item| {
+                                        let pin = session.id.clone();
+                                        let archive = session.id.clone();
+                                        item.child(
+                                            div()
+                                                .flex()
+                                                .gap_1()
+                                                .px_2()
+                                                .pb_1()
+                                                .text_size(px(11.))
+                                                .child(
+                                                    control(format!("pin-{pin}"))
+                                                        .p_1()
+                                                        .child(if pinned { "Unpin" } else { "Pin" })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.pin_session(
+                                                                    pin.clone(),
+                                                                    !pinned,
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                )
+                                                .when(!busy, |menu| {
+                                                    menu.child(
+                                                        control(format!("archive-{archive}"))
+                                                            .p_1()
+                                                            .child("Archive")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.archive_session(
+                                                                        archive.clone(),
+                                                                        cx,
+                                                                    )
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                            }),
+                    ),
+            )
+    }
+
+    fn pin_session(&mut self, id: String, pinned: bool, cx: &mut Context<Self>) {
+        self.nav.session_menu = None;
+        self.request(
+            move |app| {
+                session_store::session_set_pinned(app.state(), id.clone(), pinned)?;
+                Ok(id)
+            },
+            move |this, id, _| {
+                if let Some(session) = this.sessions.iter_mut().find(|session| session.id == id) {
+                    session.pinned = pinned;
+                }
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn archive_session(&mut self, id: String, cx: &mut Context<Self>) {
+        self.nav.session_menu = None;
+        if self.turns.contains_key(&id) || self.saving_sessions.contains(&id) {
+            return;
+        }
+        self.request(
+            move |app| {
+                session_store::session_set_archived(app.state(), id.clone(), true)?;
+                Ok(id)
+            },
+            |this, id, cx| {
+                this.sessions.retain(|session| session.id != id);
+                this.close_session_tab(&id, cx);
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn footer(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .h(px(28.))
+            .flex_shrink_0()
+            .px_3()
+            .gap_2()
+            .items_center()
+            .flex()
+            .text_size(px(11.))
+            .text_color(rgb(0xa1a1a1))
+            .border_t_1()
+            .border_color(rgb(0x2b2b2b))
+            .when_some(self.session.as_ref(), |footer, session| {
+                footer
+                    .child(
+                        control("usage-chip")
+                            .p_1()
+                            .child(provider_name(&session.harness).to_owned())
+                            .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                    )
+                    .when_some(session.branch.as_ref(), |footer, branch| {
+                        footer.child(div().truncate().max_w(px(170.)).child(branch.clone()))
+                    })
+                    .when_some(
+                        session
+                            .context_used
+                            .zip(session.context_window)
+                            .filter(|(_, total)| *total > 0),
+                        |footer, (used, total)| {
+                            footer.child(div().child(format!(
+                                "Context {:.0}%",
+                                (used as f64 / total as f64) * 100.
+                            )))
+                        },
+                    )
+            })
+            .child(div().flex_1())
+            .child(
+                control("toggle-terminal")
+                    .p_1()
+                    .child("Terminal")
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx))),
+            )
+    }
+
+    pub(super) fn handle_close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.files.visible {
+            self.close_active_file(window, cx);
+        } else if let Some(id) = self.requested_session.clone() {
+            self.close_session_tab(&id, cx);
+        }
+    }
+}
+
+pub(super) fn provider_name(provider: &str) -> &str {
+    match provider {
+        "codex" => "Codex",
+        "antigravity" => "Antigravity",
+        "claude" => "Claude Code",
+        "opencode" => "OpenCode",
+        "cursor" => "Cursor",
+        "pi" => "Pi",
+        "omp" => "OMP",
+        "grok" => "Grok",
+        "fx" => "Hermes",
+        other => other,
+    }
+}
+
+pub(super) fn project_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| name != "~")
+        .unwrap_or_else(|| {
+            if path == "~" {
+                "No project".into()
+            } else {
+                path.into()
+            }
+        })
+}

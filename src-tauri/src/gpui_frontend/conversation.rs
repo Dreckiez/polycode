@@ -1,5 +1,6 @@
 use gpui::{div, prelude::*, px, rgb, Context, Div};
 use serde_json::{json, Value};
+use std::rc::Rc;
 use tauri::Manager;
 
 use super::{codex, control, Workspace};
@@ -14,11 +15,8 @@ pub(super) struct ActiveTurn {
 
 impl Workspace {
     pub(super) fn new_session(&mut self, cx: &mut Context<Self>) {
-        if self.active_turn.is_some() || self.saving_session {
-            return;
-        }
         let id = uuid::Uuid::new_v4().to_string();
-        self.session = Some(SessionRecord {
+        let session = SessionRecord {
             id: id.clone(),
             cwd: self.project.clone(),
             title: "New Codex session".into(),
@@ -27,7 +25,10 @@ impl Workspace {
             model_settings: json!({}),
             runtime_mode: "supervised".into(),
             provider_session_id: None,
-            provider_account_id: None,
+            provider_account_id: self
+                .settings
+                .account(&self.project, "codex")
+                .filter(|account| account != "default"),
             blocks: json!([]),
             context_used: None,
             context_window: None,
@@ -36,21 +37,20 @@ impl Workspace {
             linked_work_item: None,
             created_at: 0,
             updated_at: 0,
-        });
-        self.requested_session = Some(id);
-        self.show_notes = false;
-        self.files.close();
-        self.composer.update(cx, |input, cx| input.clear(cx));
-        cx.notify();
+        };
+        self.nav.ensure_tab(&session.cwd, &id, Some(&session.title));
+        self.session_cache.insert(id.clone(), Rc::new(session));
+        self.open_session(id, cx);
     }
 
     fn send_message(&mut self, cx: &mut Context<Self>) {
-        if self.active_turn.is_some() || self.saving_session {
-            return;
-        }
         let Some(session) = self.session.as_ref() else {
             return;
         };
+        let id = session.id.clone();
+        if self.turns.contains_key(&id) || self.saving_sessions.contains(&id) {
+            return;
+        }
         if !can_send(session) {
             return;
         }
@@ -72,17 +72,20 @@ impl Workspace {
         self.error = None;
         self.composer.update(cx, |input, cx| input.clear(cx));
         let (process, events) = codex::start(self.backend.clone(), update.clone(), prompt);
-        self.active_turn = Some(ActiveTurn {
-            session: update,
-            process,
-            text: String::new(),
-            approvals: Vec::new(),
-        });
+        self.turns.insert(
+            id.clone(),
+            ActiveTurn {
+                session: update,
+                process,
+                text: String::new(),
+                approvals: Vec::new(),
+            },
+        );
         cx.spawn(async move |view, cx| {
             while let Ok(event) = events.recv().await {
                 if view
                     .update(cx, |view, cx| {
-                        if let Some(turn) = view.active_turn.as_mut() {
+                        if let Some(turn) = view.turns.get_mut(&id) {
                             match event {
                                 Ok(codex::Event::Thread(id)) => {
                                     turn.session.provider_session_id = Some(id)
@@ -110,20 +113,21 @@ impl Workspace {
                     return;
                 }
             }
-            let _ = view.update(cx, Self::save_turn);
+            let _ = view.update(cx, |view, cx| view.save_turn(&id, cx));
         })
         .detach();
         cx.notify();
     }
 
-    fn save_turn(&mut self, cx: &mut Context<Self>) {
-        let Some(mut turn) = self.active_turn.take() else {
+    fn save_turn(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(mut turn) = self.turns.remove(id) else {
             return;
         };
         if !turn.text.is_empty() {
             append_block(&mut turn.session, "assistant", turn.text);
         }
-        self.saving_session = true;
+        let id = id.to_owned();
+        self.saving_sessions.insert(id.clone());
         let app = self.backend.clone();
         let work = cx.background_executor().spawn(async move {
             let summary = session_store::session_upsert(app.state(), turn.session)?;
@@ -133,12 +137,22 @@ impl Workspace {
         cx.spawn(async move |view, cx| {
             let result = work.await;
             let _ = view.update(cx, |view, cx| {
-                view.saving_session = false;
+                view.saving_sessions.remove(&id);
                 match result {
                     Ok((summary, record)) => {
-                        view.sessions.retain(|session| session.id != summary.id);
-                        view.sessions.insert(0, summary);
-                        view.session = record;
+                        let record = record.map(Rc::new);
+                        view.nav
+                            .refresh_titles(&summary.cwd, std::slice::from_ref(&summary));
+                        if view.project == summary.cwd {
+                            view.sessions.retain(|session| session.id != summary.id);
+                            view.sessions.insert(0, summary);
+                        }
+                        if let Some(record) = &record {
+                            view.session_cache.insert(id.clone(), record.clone());
+                        }
+                        if view.requested_session.as_deref() == Some(&id) {
+                            view.session = record;
+                        }
                     }
                     Err(error) => view.error = Some(error),
                 }
@@ -149,10 +163,14 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn live_turn(&self) -> Vec<Div> {
-        let Some(turn) = &self.active_turn else {
-            return Vec::new();
-        };
+    fn active_turn(&self) -> Option<&ActiveTurn> {
+        self.requested_session
+            .as_ref()
+            .and_then(|id| self.turns.get(id))
+    }
+
+    pub(super) fn live_turn(&self) -> Option<(String, String)> {
+        let turn = self.active_turn()?;
         let prompt = turn
             .session
             .blocks
@@ -160,21 +178,18 @@ impl Workspace {
             .and_then(|blocks| blocks.last())
             .and_then(|block| block["text"].as_str())
             .unwrap_or_default();
-        vec![
-            super::message_row("You", prompt.to_owned()),
-            super::message_row(
-                "Assistant",
-                if turn.text.is_empty() {
-                    "Working…".into()
-                } else {
-                    turn.text.clone()
-                },
-            ),
-        ]
+        Some((
+            prompt.to_owned(),
+            if turn.text.is_empty() {
+                "Working…".into()
+            } else {
+                turn.text.clone()
+            },
+        ))
     }
 
     pub(super) fn composer_view(&self, cx: &mut Context<Self>) -> Div {
-        if let Some(turn) = &self.active_turn {
+        if let Some(turn) = self.active_turn() {
             return div()
                 .flex()
                 .flex_col()
@@ -209,16 +224,20 @@ impl Workspace {
                 )
                 .child(control("stop-turn").child("Stop").on_click(cx.listener(
                     |this, _, _, _| {
-                        if let Some(turn) = &this.active_turn {
+                        if let Some(turn) = this.active_turn() {
                             turn.process.stop();
                         }
                     },
                 )));
         }
-        if self.saving_session {
+        if self
+            .requested_session
+            .as_ref()
+            .is_some_and(|id| self.saving_sessions.contains(id))
+        {
             return div().text_sm().child("Saving conversation…");
         }
-        if !self.session.as_ref().is_some_and(can_send) {
+        if !self.session.as_deref().is_some_and(can_send) {
             return div().text_sm().text_color(rgb(0xaaaaaa)).child("This session is available to read. Use New Codex session to send a message in Supervised mode.");
         }
         div()
@@ -246,7 +265,11 @@ impl Workspace {
     }
 
     fn decide(&mut self, id: Value, allow: bool, cx: &mut Context<Self>) {
-        if let Some(turn) = &mut self.active_turn {
+        if let Some(turn) = self
+            .requested_session
+            .as_ref()
+            .and_then(|session| self.turns.get_mut(session))
+        {
             turn.process.decide(id.clone(), allow);
             turn.approvals.retain(|(request, _)| *request != id);
             cx.notify();
