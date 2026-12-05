@@ -39,6 +39,7 @@ pub(super) struct Input {
     scroll: ScrollHandle,
     dragging: bool,
     composer: bool,
+    submit_on_enter: bool,
     vertical_x: Option<Pixels>,
     revision: u64,
     undo: VecDeque<Edit>,
@@ -95,6 +96,7 @@ impl Input {
             scroll: ScrollHandle::new(),
             dragging: false,
             composer: false,
+            submit_on_enter: false,
             vertical_x: None,
             revision: 0,
             undo: VecDeque::new(),
@@ -113,12 +115,25 @@ impl Input {
         input
     }
 
+    pub(super) fn change_path(&mut self, path: String, cx: &mut Context<Self>) {
+        self.path = Some(path);
+        self.syntax = Arc::new(Vec::new());
+        self.shape.borrow_mut().take();
+        self.highlight(Duration::ZERO, cx);
+        cx.notify();
+    }
+
     pub(super) fn text(&self) -> &str {
         &self.text
     }
 
     pub(super) fn accept_attachments(&mut self) {
         self.composer = true;
+        self.enable_submit();
+    }
+
+    pub(super) fn enable_submit(&mut self) {
+        self.submit_on_enter = true;
     }
 
     pub(super) fn revision(&self) -> u64 {
@@ -417,7 +432,7 @@ impl Input {
         let key = &event.keystroke;
         let shift = key.modifiers.shift;
         let selected = self.selection();
-        if self.composer
+        if self.submit_on_enter
             && key.key == "enter"
             && !shift
             && !key.modifiers.alt

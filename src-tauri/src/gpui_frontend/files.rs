@@ -9,7 +9,13 @@ use gpui::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{control, input::Input, navigation::project_name, Workspace};
+use super::{
+    control,
+    explorer::{contains, Target},
+    input::Input,
+    navigation::project_name,
+    Workspace,
+};
 use crate::fs::{self, DirEntry};
 use tauri_plugin_opener::OpenerExt;
 
@@ -21,6 +27,7 @@ pub(super) struct Files {
     expanded: HashSet<String>,
     tabs: Vec<FileTab>,
     active: Option<String>,
+    folder_reads: HashMap<String, u64>,
 }
 
 struct FileTab {
@@ -105,6 +112,69 @@ impl Files {
         let path = self.active.as_ref()?;
         self.tabs.iter().find(|tab| &tab.path == path)
     }
+
+    pub(super) fn has_dirty_tree(&self, path: &str, cx: &gpui::App) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| contains(path, &tab.path) && tab.dirty(cx))
+    }
+
+    pub(super) fn has_save_in_tree(&self, path: &str) -> bool {
+        self.tabs.iter().any(|tab| {
+            contains(path, &tab.path)
+                && matches!(tab.content, FileContent::Text { saving: true, .. })
+        })
+    }
+
+    pub(super) fn remove_tree(&mut self, path: &str, cx: &gpui::App) {
+        self.tabs
+            .retain(|tab| !contains(path, &tab.path) || tab.dirty(cx));
+        self.expanded.retain(|folder| !contains(path, folder));
+        self.folders.retain(|folder, _| !contains(path, folder));
+        self.folder_reads
+            .retain(|folder, _| !contains(path, folder));
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| !self.tabs.iter().any(|tab| &tab.path == active))
+        {
+            self.active = self.tabs.last().map(|tab| tab.path.clone());
+            self.visible &= self.active.is_some();
+        }
+    }
+
+    pub(super) fn relocate_tree(&mut self, old: &str, new: &str, cx: &mut Context<Workspace>) {
+        let changed = |path: &str| super::explorer::relocated_path(path, old, new);
+        let moved: HashSet<_> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| changed(&tab.path))
+            .collect();
+        self.tabs
+            .retain(|tab| !moved.contains(&tab.path) || contains(old, &tab.path) || tab.dirty(cx));
+        for tab in &mut self.tabs {
+            if let Some(path) = changed(&tab.path) {
+                tab.path = path.clone();
+                match &mut tab.content {
+                    FileContent::Text { input, .. } => {
+                        input.update(cx, |input, cx| input.change_path(path, cx))
+                    }
+                    _ => tab.content = FileContent::Unloaded,
+                }
+            }
+        }
+        if let Some(path) = self.active.as_ref().and_then(|path| changed(path)) {
+            self.active = Some(path);
+        }
+        for old_folder in self.expanded.iter().cloned().collect::<Vec<_>>() {
+            if let Some(folder) = changed(&old_folder) {
+                self.expanded.remove(&old_folder);
+                self.expanded.insert(folder);
+            }
+        }
+        self.folders.retain(|folder, _| !contains(old, folder));
+        self.folder_reads.retain(|folder, _| !contains(old, folder));
+    }
 }
 
 impl Workspace {
@@ -120,10 +190,17 @@ impl Workspace {
 
     fn load_folder(&mut self, path: String, cx: &mut Context<Self>) {
         let project = self.project.clone();
+        let request_id = self.next_folder_request;
+        self.next_folder_request = self.next_folder_request.wrapping_add(1);
+        self.files.folder_reads.insert(path.clone(), request_id);
         self.request(
             move |_| Ok((fs::list_dir(path.clone())?, path)),
             move |this, (entries, path), _| {
                 if let Some(files) = this.project_files_mut(&project) {
+                    if files.folder_reads.get(&path) != Some(&request_id) {
+                        return;
+                    }
+                    files.folder_reads.remove(&path);
                     files.folders.insert(
                         path,
                         entries.into_iter().filter(|entry| !entry.ignored).collect(),
@@ -132,6 +209,36 @@ impl Workspace {
             },
             cx,
         );
+    }
+
+    pub(super) fn refresh_files(&mut self, cx: &mut Context<Self>) {
+        self.files.folders.clear();
+        let paths: Vec<_> = self.files.expanded.iter().cloned().collect();
+        self.load_folder(self.project.clone(), cx);
+        for path in paths {
+            self.load_folder(path, cx);
+        }
+    }
+
+    pub(super) fn expand_to_file(&mut self, path: &str, directory: bool, cx: &mut Context<Self>) {
+        let root = fs::expand_home(&self.project);
+        let path = fs::expand_home(path);
+        let folder = if directory {
+            Some(path.as_path())
+        } else {
+            path.parent()
+        };
+        for directory in folder
+            .into_iter()
+            .flat_map(Path::ancestors)
+            .take_while(|directory| {
+                let path = fs::path_to_js(directory);
+                contains(&self.project, &path) && !root.eq(directory)
+            })
+        {
+            self.files.expanded.insert(fs::path_to_js(directory));
+        }
+        self.refresh_files(cx);
     }
 
     fn toggle_folder(&mut self, path: String, cx: &mut Context<Self>) {
@@ -174,21 +281,20 @@ impl Workspace {
                         control("refresh-files")
                             .p_1()
                             .child("Refresh")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.files.folders.clear();
-                                let paths: Vec<_> = this.files.expanded.iter().cloned().collect();
-                                this.load_folder(this.project.clone(), cx);
-                                for path in paths {
-                                    this.load_folder(path, cx);
-                                }
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_files(cx))),
                     )
                     .child(
-                        control("reveal-root")
+                        control("file-root-menu")
                             .p_1()
-                            .child("Reveal")
+                            .aria_label("Project file actions")
+                            .child("⋯")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.reveal_file(this.project.clone(), cx);
+                                this.explorer.show(Target {
+                                    path: this.project.clone(),
+                                    directory: true,
+                                    root: true,
+                                });
+                                cx.notify();
                             })),
                     ),
             )
@@ -255,7 +361,11 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, _, _, cx| {
-                            this.file_context = Some(reveal.clone());
+                            this.explorer.show(Target {
+                                path: reveal.clone(),
+                                directory: is_dir,
+                                root: false,
+                            });
                             cx.notify();
                         }),
                     ),
@@ -267,7 +377,7 @@ impl Workspace {
     }
 
     pub(super) fn reveal_file(&mut self, path: String, cx: &mut Context<Self>) {
-        self.file_context = None;
+        self.explorer.close_overlay();
         self.request(
             move |_| tauri::async_runtime::block_on(fs::reveal_path(path)),
             |_, (), _| {},
@@ -282,44 +392,6 @@ impl Workspace {
         } else {
             self.open_file(path, cx);
         }
-    }
-
-    pub(super) fn file_context_menu(&self, cx: &mut Context<Self>) -> Div {
-        let Some(path) = self.file_context.clone() else {
-            return div();
-        };
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .border_b_1()
-            .border_color(rgb(0x303030))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(12.))
-                    .child(project_name(&path)),
-            )
-            .child(
-                control("reveal-context")
-                    .p_1()
-                    .child("Reveal in File Explorer")
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.reveal_file(path.clone(), cx)),
-                    ),
-            )
-            .child(
-                control("dismiss-file-menu")
-                    .p_1()
-                    .child("×")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.file_context = None;
-                        cx.notify();
-                    })),
-            )
     }
 
     pub(super) fn open_file(&mut self, path: String, cx: &mut Context<Self>) {
@@ -479,6 +551,11 @@ impl Workspace {
     }
 
     pub(super) fn save_file(&mut self, cx: &mut Context<Self>) {
+        if self.explorer.is_busy(&self.project) {
+            self.error = Some("Wait for the file operation to finish before saving".into());
+            cx.notify();
+            return;
+        }
         let Some(path) = self.files.active.clone() else {
             return;
         };

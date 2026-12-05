@@ -8,6 +8,7 @@ mod codex;
 mod conversation;
 mod dock;
 mod editor_search;
+mod explorer;
 mod files;
 mod input;
 mod models;
@@ -118,7 +119,8 @@ struct Workspace {
     files: files::Files,
     editor_search: Option<editor_search::FindBar>,
     file_focus: bool,
-    file_context: Option<String>,
+    explorer: explorer::Explorer,
+    next_folder_request: u64,
     changes: HashMap<String, crate::fs::GitDiffIndex>,
     current_diff: Option<changes::Diff>,
     settings_open: bool,
@@ -173,7 +175,8 @@ impl Workspace {
             files: files::Files::default(),
             editor_search: None,
             file_focus: false,
-            file_context: None,
+            explorer: explorer::Explorer::default(),
+            next_folder_request: 0,
             changes: HashMap::new(),
             current_diff: None,
             settings_open: false,
@@ -960,12 +963,12 @@ impl Render for Workspace {
                 if this.nav.search.is_some()
                     || this.settings_open
                     || this.show_notes
-                    || this.file_context.is_some()
+                    || this.explorer.has_overlay()
                 {
                     this.nav.close_overlays();
                     this.settings_open = false;
                     this.show_notes = false;
-                    this.file_context = None;
+                    this.explorer.close_overlay();
                     cx.notify();
                 }
             }))
@@ -1017,8 +1020,8 @@ impl Render for Workspace {
                                 ),
                         )
                     })
-                    .when(self.file_context.is_some(), |body| {
-                        body.child(self.file_context_menu(cx))
+                    .when(self.explorer.has_overlay(), |body| {
+                        body.child(self.explorer_overlay(cx))
                     })
                     .child({
                         let center = div()

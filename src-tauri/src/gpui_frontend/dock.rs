@@ -101,6 +101,20 @@ impl Dock {
 }
 
 impl Workspace {
+    pub(super) fn open_terminal_in(
+        &mut self,
+        cwd: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_terminal(cwd, cx);
+        if let Some(terminal) = self.terminal.visible() {
+            terminal.read(cx).focus().focus(window, cx);
+        }
+        self.queue_layout_save(cx);
+        cx.notify();
+    }
+
     pub(super) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.terminal.state.open = !self.terminal.state.open;
         self.terminal.change_side = false;

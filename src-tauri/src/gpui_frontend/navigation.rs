@@ -677,7 +677,7 @@ impl Workspace {
         self.terminal = next.terminal;
         self.nav.sidebar = next.sidebar;
         self.current_diff = None;
-        self.file_context = None;
+        self.explorer.close_overlay();
     }
 
     pub(super) fn restore_current_surfaces(&mut self, project: &str) {
