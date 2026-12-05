@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use async_channel::Sender;
+use gpui::{BackgroundExecutor, FutureExt};
 use serde_json::{json, Value};
 
 use super::provider::{Child, Event, Message, Provider};
@@ -22,6 +23,7 @@ struct Acp<'a> {
     questions: HashMap<Value, Vec<Question>>,
     next_id: u64,
     stderr: Option<String>,
+    executor: BackgroundExecutor,
 }
 
 pub(super) async fn run(
@@ -30,6 +32,7 @@ pub(super) async fn run(
     session: SessionUpsert,
     prompt: String,
     events: &Sender<Result<Event, String>>,
+    executor: BackgroundExecutor,
 ) -> Result<(), String> {
     let model = native_model(&session.model);
     let effort = string(&session.model_settings, &["effort", "reasoning"]);
@@ -66,6 +69,7 @@ pub(super) async fn run(
         questions: HashMap::new(),
         next_id: 0,
         stderr: None,
+        executor,
     };
     let result = acp.converse(cwd, &session, model, effort, prompt).await;
     match result {
@@ -264,6 +268,22 @@ impl Acp<'_> {
     }
 
     async fn request(&mut self, method: &str, params: Value, live: bool) -> Result<Value, Failure> {
+        if live {
+            return self.request_inner(method, params, true).await;
+        }
+        let executor = self.executor.clone();
+        self.request_inner(method, params, false)
+            .with_timeout(Duration::from_secs(30), &executor)
+            .await
+            .map_err(|_| Failure::Transport(format!("Timed out waiting for {method}")))?
+    }
+
+    async fn request_inner(
+        &mut self,
+        method: &str,
+        params: Value,
+        live: bool,
+    ) -> Result<Value, Failure> {
         self.next_id += 1;
         let request = self.next_id;
         self.write(json!({"jsonrpc":"2.0","id":request,"method":method,"params":params}))?;
@@ -563,7 +583,7 @@ fn grok_auth(init: &Value) -> Option<&str> {
     })
 }
 
-fn native_model(model: &str) -> &str {
+pub(super) fn native_model(model: &str) -> &str {
     let model = model.trim();
     let model = model.split_once(':').map_or(model, |(_, value)| value);
     model.split_once('[').map_or(model, |(value, _)| value)

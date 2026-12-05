@@ -226,8 +226,13 @@ impl Workspace {
         self.error = None;
         self.composer_options = None;
         composer.update(cx, |input, cx| input.clear(cx));
-        let (process, events) =
-            provider::start(self.backend.clone(), provider, update.clone(), prompt);
+        let (process, events) = provider::start(
+            self.backend.clone(),
+            provider,
+            update.clone(),
+            prompt,
+            cx.background_executor().clone(),
+        );
         let id = id.to_owned();
         self.turns.insert(
             id.clone(),

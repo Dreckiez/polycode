@@ -14,16 +14,20 @@ pub(super) enum Provider {
     Cursor,
     Fx,
     Grok,
+    Omp,
+    Pi,
 }
 
 impl Provider {
-    pub(super) const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 8] = [
         Self::Antigravity,
         Self::Claude,
         Self::Codex,
         Self::Cursor,
         Self::Fx,
         Self::Grok,
+        Self::Omp,
+        Self::Pi,
     ];
 
     pub(super) fn has_profiles(self) -> bool {
@@ -42,6 +46,8 @@ impl Provider {
             Self::Cursor => "cursor",
             Self::Fx => "fx",
             Self::Grok => "grok",
+            Self::Omp => "omp",
+            Self::Pi => "pi",
         }
     }
 
@@ -53,6 +59,8 @@ impl Provider {
             Self::Cursor => harness::harness_resolve_cursor(),
             Self::Fx => harness::harness_resolve_fx(),
             Self::Grok => harness::harness_resolve_grok(),
+            Self::Omp => harness::harness_resolve_omp(),
+            Self::Pi => harness::harness_resolve_pi(),
         }
         .map(|binary| binary.path)
     }
@@ -239,6 +247,7 @@ pub(super) fn start(
     provider: Provider,
     session: SessionUpsert,
     prompt: String,
+    executor: gpui::BackgroundExecutor,
 ) -> (Turn, Receiver<Result<Event, String>>) {
     let (child, turn) = Child::new(app, provider);
     let (events, delivered) = async_channel::unbounded();
@@ -265,7 +274,10 @@ pub(super) fn start(
             Provider::Antigravity => super::antigravity::run(child, session, prompt, &events).await,
             Provider::Claude => super::claude::run(child, session, prompt, &events).await,
             Provider::Cursor | Provider::Fx | Provider::Grok => {
-                super::acp::run(child, provider, session, prompt, &events).await
+                super::acp::run(child, provider, session, prompt, &events, executor).await
+            }
+            Provider::Omp | Provider::Pi => {
+                super::pi::run(child, provider, session, prompt, &events, executor).await
             }
         };
         if let Err(error) = result {

@@ -9,6 +9,7 @@ mod files;
 mod input;
 mod navigation;
 mod panes;
+mod pi;
 mod preferences;
 mod profile_login;
 mod provider;
