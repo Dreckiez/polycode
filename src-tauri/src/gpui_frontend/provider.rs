@@ -10,10 +10,24 @@ pub(super) enum Provider {
     Antigravity,
     Claude,
     Codex,
+    Cursor,
+    Fx,
+    Grok,
 }
 
 impl Provider {
-    pub(super) const ALL: [Self; 3] = [Self::Antigravity, Self::Claude, Self::Codex];
+    pub(super) const ALL: [Self; 6] = [
+        Self::Antigravity,
+        Self::Claude,
+        Self::Codex,
+        Self::Cursor,
+        Self::Fx,
+        Self::Grok,
+    ];
+
+    pub(super) fn has_profiles(self) -> bool {
+        matches!(self, Self::Antigravity | Self::Claude | Self::Codex)
+    }
 
     pub(super) fn parse(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|provider| provider.id() == id)
@@ -24,6 +38,9 @@ impl Provider {
             Self::Antigravity => "antigravity",
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Cursor => "cursor",
+            Self::Fx => "fx",
+            Self::Grok => "grok",
         }
     }
 
@@ -32,6 +49,9 @@ impl Provider {
             Self::Antigravity => harness::harness_resolve_antigravity(),
             Self::Claude => harness::harness_resolve_claude(),
             Self::Codex => harness::harness_resolve_codex(),
+            Self::Cursor => harness::harness_resolve_cursor(),
+            Self::Fx => harness::harness_resolve_fx(),
+            Self::Grok => harness::harness_resolve_grok(),
         }
         .map(|binary| binary.path)
     }
@@ -233,6 +253,9 @@ pub(super) fn start(
             Provider::Codex => super::codex::run(child, session, prompt, &events).await,
             Provider::Antigravity => super::antigravity::run(child, session, prompt, &events).await,
             Provider::Claude => super::claude::run(child, session, prompt, &events).await,
+            Provider::Cursor | Provider::Fx | Provider::Grok => {
+                super::acp::run(child, provider, session, prompt, &events).await
+            }
         };
         if let Err(error) = result {
             let _ = events.try_send(Err(error));

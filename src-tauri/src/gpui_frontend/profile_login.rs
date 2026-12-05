@@ -39,6 +39,7 @@ async fn login(
         Provider::Codex => &["login"],
         Provider::Claude => &["auth", "login"],
         Provider::Antigravity => &["acp", "--stdio"],
+        _ => return Err("This provider uses its own CLI sign-in".into()),
     };
     child.spawn(
         args.iter().map(|arg| (*arg).to_owned()).collect(),

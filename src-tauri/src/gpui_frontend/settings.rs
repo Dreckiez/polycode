@@ -28,6 +28,7 @@ use crate::{
 pub(super) struct Settings {
     section: Section,
     profiles: Option<Vec<ProviderEntry>>,
+    installed: Vec<Provider>,
     archived: Vec<SessionSummary>,
     preferences: Preferences,
     revision: Arc<AtomicU64>,
@@ -76,7 +77,7 @@ impl Settings {
     }
 
     pub(super) fn available(&self) -> impl Iterator<Item = Provider> + '_ {
-        self.profiles.iter().flatten().map(|entry| entry.provider)
+        self.installed.iter().copied()
     }
 
     pub(super) fn account(&self, project: &str, provider: &'static str) -> Option<String> {
@@ -342,17 +343,26 @@ impl Workspace {
                     .app_data_dir()
                     .map_err(|error| error.to_string())?
                     .join("provider-accounts");
-                Ok(Provider::ALL
+                let installed: Vec<_> = Provider::ALL
                     .into_iter()
                     .filter(|provider| provider.resolve().is_ok())
+                    .collect();
+                let profiles = installed
+                    .iter()
+                    .copied()
+                    .filter(|provider| provider.has_profiles())
                     .map(|provider| {
                         let mut profiles = account_ids(&root.join(provider.id()));
                         profiles.insert(0, "default".to_owned());
                         ProviderEntry { provider, profiles }
                     })
-                    .collect())
+                    .collect();
+                Ok((installed, profiles))
             },
-            |this, providers, _| this.settings.profiles = Some(providers),
+            |this, (installed, profiles), _| {
+                this.settings.installed = installed;
+                this.settings.profiles = Some(profiles);
+            },
             cx,
         );
     }

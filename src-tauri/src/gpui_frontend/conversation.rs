@@ -89,7 +89,14 @@ impl ActiveTurn {
                 if let Some(fields) = fields.as_object_mut() {
                     fields.remove("detail");
                 }
-                block.tool = Some(fields);
+                if let Some(new_fields) = fields.as_object() {
+                    let tool = block.tool.get_or_insert_with(
+                        || json!({"title":"Tool","kind":"other","status":"in_progress"}),
+                    );
+                    if let Some(tool) = tool.as_object_mut() {
+                        tool.extend(new_fields.clone());
+                    }
+                }
             }
             provider::Event::ToolOutput { item, text } => {
                 let block = self.item(item, "tool");

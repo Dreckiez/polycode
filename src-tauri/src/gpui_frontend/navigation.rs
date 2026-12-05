@@ -1065,7 +1065,8 @@ impl Workspace {
             .border_t_1()
             .border_color(rgb(0x2b2b2b))
             .when_some(self.session.as_ref(), |footer, session| {
-                let provider = super::provider::Provider::parse(&session.harness);
+                let provider = super::provider::Provider::parse(&session.harness)
+                    .filter(|provider| provider.has_profiles());
                 let account =
                     self.account_label(&session.harness, session.provider_account_id.as_deref());
                 footer
