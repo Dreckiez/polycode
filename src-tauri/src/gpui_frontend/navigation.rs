@@ -202,6 +202,7 @@ pub(super) struct SavedLayout {
     queues: BTreeMap<String, super::queue::Queue>,
     recoveries: BTreeMap<String, super::recovery::Recovery>,
     session_folders: BTreeMap<String, Vec<session_folders::Folder>>,
+    turn_edits: BTreeMap<String, super::edit_turn::SavedEdit>,
     sidebar_open: bool,
 }
 
@@ -627,6 +628,9 @@ impl Workspace {
         self.draft_attachments = layout.draft_attachments.into_iter().collect();
         self.draft_notes = layout.draft_notes.into_iter().collect();
         self.draft_plans = layout.draft_plans.into_iter().collect();
+        for (id, edit) in layout.turn_edits {
+            self.restore_turn_edit(&id, edit.target, edit.text, edit.attachments, cx);
+        }
         self.recoveries = layout.recoveries;
         self.notes.selected = layout.selected_note;
         self.queues = layout
@@ -740,7 +744,17 @@ impl Workspace {
         recoveries.extend(
             self.turns
                 .iter()
-                .map(|(id, turn)| (id.clone(), turn.recovery_snapshot())),
+                .filter_map(|(id, turn)| Some((id.clone(), turn.recovery_snapshot()?))),
+        );
+        let mut turn_edits: BTreeMap<_, _> = self
+            .turn_edits
+            .iter()
+            .map(|(id, edit)| (id.clone(), edit.saved(cx)))
+            .collect();
+        turn_edits.extend(
+            self.turns
+                .iter()
+                .filter_map(|(id, turn)| Some((id.clone(), turn.pending_edit()?))),
         );
         SavedLayout {
             project: self.project.clone(),
@@ -772,6 +786,7 @@ impl Workspace {
             queues,
             recoveries,
             session_folders: self.nav.session_folders.clone(),
+            turn_edits,
             sidebar_open: self.nav.sidebar_open,
         }
     }

@@ -163,6 +163,7 @@ impl Workspace {
             note: None,
             planning: false,
             approved_plan: Some(review.plan.clone()),
+            rewrite: None,
             referenced_notes: Vec::new(),
         };
         if self.begin_message(id, &prompt, cx) {

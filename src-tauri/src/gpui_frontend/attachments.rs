@@ -123,12 +123,15 @@ pub(super) struct Prompt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) approved_plan: Option<String>,
     #[serde(skip)]
+    pub(super) rewrite: Option<super::edit_turn::Target>,
+    #[serde(skip)]
     pub(super) referenced_notes: Vec<super::notebook::Card>,
 }
 
 impl Prompt {
     pub(super) fn compacts_context(&self) -> bool {
         !self.planning
+            && self.rewrite.is_none()
             && self.approved_plan.is_none()
             && self.note.is_none()
             && self.attachments.is_empty()

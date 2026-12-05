@@ -35,6 +35,14 @@ pub(super) struct ActiveTurn {
     approved_plan: Option<String>,
     journal: super::recovery::Recovery,
     checkpoint_at: Instant,
+    rewrite: Option<Rewrite>,
+}
+
+struct Rewrite {
+    prompt: Prompt,
+    target: super::edit_turn::Target,
+    message: Value,
+    rewound: bool,
 }
 
 struct LiveItem {
@@ -55,12 +63,35 @@ pub(super) enum ComposerOptions {
 }
 
 impl ActiveTurn {
-    pub(super) fn recovery_snapshot(&self) -> super::recovery::Recovery {
-        self.journal.capture(
+    pub(super) fn visible_history_length(&self, length: usize) -> usize {
+        self.rewrite
+            .as_ref()
+            .filter(|rewrite| rewrite.rewound)
+            .map_or(length, |rewrite| length.min(rewrite.target.start))
+    }
+
+    pub(super) fn recovery_snapshot(&self) -> Option<super::recovery::Recovery> {
+        if self
+            .rewrite
+            .as_ref()
+            .is_some_and(|rewrite| !rewrite.rewound)
+        {
+            return None;
+        }
+        Some(self.journal.capture(
             &self.session,
             self.output.iter().map(|item| item.block(true)),
             false,
-        )
+        ))
+    }
+
+    pub(super) fn pending_edit(&self) -> Option<super::edit_turn::SavedEdit> {
+        let rewrite = self.rewrite.as_ref().filter(|rewrite| !rewrite.rewound)?;
+        Some(super::edit_turn::SavedEdit {
+            text: rewrite.prompt.text.clone(),
+            target: rewrite.target.clone(),
+            attachments: rewrite.prompt.attachments.clone(),
+        })
     }
 
     fn item(&mut self, item: String, role: &'static str) -> &mut LiveItem {
@@ -96,6 +127,17 @@ impl ActiveTurn {
     fn receive(&mut self, event: provider::Event, cx: &mut Context<Workspace>) {
         match event {
             provider::Event::Thread(id) => self.session.provider_session_id = Some(id),
+            provider::Event::Rewound => {
+                if let Some(rewrite) = self.rewrite.as_mut().filter(|rewrite| !rewrite.rewound) {
+                    if let Some(blocks) = self.session.blocks.as_array_mut() {
+                        blocks.truncate(rewrite.target.start);
+                        blocks.push(rewrite.message.clone());
+                    }
+                    self.session.context_used = None;
+                    self.journal.rewind_from(rewrite.target.start);
+                    rewrite.rewound = true;
+                }
+            }
             provider::Event::TurnStarted(id) => {
                 if !self.compacting {
                     if let Some(prompt) = self
@@ -293,6 +335,7 @@ impl Workspace {
             note: self.draft_notes.get(id).cloned(),
             planning,
             approved_plan: None,
+            rewrite: None,
             referenced_notes: Vec::new(),
         };
         if prompt.is_empty() {
@@ -435,7 +478,22 @@ impl Workspace {
                 .take(64)
                 .collect();
         }
-        append_user_message(&mut update, prompt);
+        let rewrite = if let Some(target) = &prompt.rewrite {
+            if !super::edit_turn::validate(session, target) {
+                self.error = Some("The last message changed. Open it again before editing.".into());
+                cx.notify();
+                return false;
+            }
+            Some(Rewrite {
+                prompt: prompt.clone(),
+                target: target.clone(),
+                message: user_message(prompt),
+                rewound: false,
+            })
+        } else {
+            append_user_message(&mut update, prompt);
+            None
+        };
         self.error = None;
         let (process, events) = provider::start(
             self.backend.clone(),
@@ -462,6 +520,7 @@ impl Workspace {
                 approved_plan: prompt.approved_plan.clone(),
                 journal,
                 checkpoint_at: Instant::now(),
+                rewrite,
             },
         );
         self.queue_layout_save(cx);
@@ -469,6 +528,7 @@ impl Workspace {
             while let Ok(event) = events.recv().await {
                 if view
                     .update(cx, |view, cx| {
+                        let mut rewound = false;
                         for event in std::iter::once(event)
                             .chain((0..15).map_while(|_| events.try_recv().ok()))
                         {
@@ -477,6 +537,7 @@ impl Workspace {
                                     view.settle_steer(&id, &message, error, cx);
                                 }
                                 Ok(event) => {
+                                    rewound |= matches!(event, provider::Event::Rewound);
                                     if let Some(turn) = view.turns.get_mut(&id) {
                                         turn.receive(event, cx);
                                     }
@@ -501,7 +562,8 @@ impl Workspace {
                         if let Some(turn) = view.turns.get_mut(&id) {
                             let provider_known = turn.session.provider_session_id.is_some()
                                 && turn.journal.update.provider_session_id.is_none();
-                            if provider_known
+                            if rewound
+                                || provider_known
                                 || turn.checkpoint_at.elapsed() >= Duration::from_secs(8)
                             {
                                 turn.journal
@@ -530,6 +592,26 @@ impl Workspace {
         let Some(mut turn) = self.turns.remove(id) else {
             return;
         };
+        if let Some(rewrite) = turn.rewrite.take() {
+            if !rewrite.rewound {
+                self.restore_turn_edit(
+                    id,
+                    rewrite.target,
+                    rewrite.prompt.text,
+                    rewrite.prompt.attachments,
+                    cx,
+                );
+            } else if turn.provider_turn_id.is_none() && turn.interrupted {
+                if let Some(blocks) = turn.session.blocks.as_array_mut() {
+                    blocks.truncate(rewrite.target.start);
+                }
+                let mut prompt = rewrite.prompt;
+                prompt.rewrite = None;
+                let queue = self.queues.entry(id.to_owned()).or_default();
+                queue.paused = true;
+                queue.messages.push_front(QueuedMessage::new(prompt));
+            }
+        }
         if !turn.steering.is_empty() {
             let queue = self.queues.entry(id.to_owned()).or_default();
             queue.paused = true;
@@ -670,11 +752,17 @@ impl Workspace {
             return Vec::new();
         };
         let mut blocks: Vec<_> = turn
-            .session
-            .blocks
-            .as_array()
-            .and_then(|blocks| blocks.last())
-            .cloned()
+            .rewrite
+            .as_ref()
+            .filter(|rewrite| !rewrite.rewound)
+            .map(|rewrite| rewrite.message.clone())
+            .or_else(|| {
+                turn.session
+                    .blocks
+                    .as_array()
+                    .and_then(|blocks| blocks.last())
+                    .cloned()
+            })
             .into_iter()
             .collect();
         if turn.output.is_empty() {
@@ -704,8 +792,13 @@ impl Workspace {
         if !busy {
             composer =
                 composer.when_some(self.plan_controls(session, cx), |row, plan| row.child(plan));
+            composer = composer.when_some(self.edit_turn_controls(session, cx), |row, edit| {
+                row.child(edit)
+            });
         }
-        composer.child(self.composer_input(session, busy, cx))
+        composer.when(busy || !self.is_editing_turn(session), |row| {
+            row.child(self.composer_input(session, busy, cx))
+        })
     }
 
     fn turn_controls(

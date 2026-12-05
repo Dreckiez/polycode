@@ -7,6 +7,7 @@ mod claude;
 mod codex;
 mod conversation;
 mod dock;
+mod edit_turn;
 mod editor_search;
 mod explorer;
 mod files;
@@ -117,6 +118,7 @@ struct Workspace {
     draft_attachments: HashMap<String, Vec<attachments::Attachment>>,
     draft_notes: HashMap<String, notebook::Card>,
     draft_plans: HashSet<String>,
+    turn_edits: HashMap<String, edit_turn::Edit>,
     plan_review: Option<planning::Review>,
     attachment_tasks: HashMap<String, usize>,
     attachment_preview: Option<Entity<files::Image>>,
@@ -173,6 +175,7 @@ impl Workspace {
             draft_attachments: HashMap::new(),
             draft_notes: HashMap::new(),
             draft_plans: HashSet::new(),
+            turn_edits: HashMap::new(),
             plan_review: None,
             attachment_tasks: HashMap::new(),
             attachment_preview: None,
@@ -651,6 +654,10 @@ impl Workspace {
         let Some(session) = session else { return view };
         let live = self.live_turn(id);
         let committed = session.blocks.as_array().map_or(0, Vec::len);
+        let committed = self
+            .turns
+            .get(id)
+            .map_or(committed, |turn| turn.visible_history_length(committed));
         let count = committed + live.len();
         let composer = self.composer_view(&session, cx);
         let state = self

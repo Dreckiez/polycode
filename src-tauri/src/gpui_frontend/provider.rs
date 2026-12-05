@@ -87,6 +87,7 @@ impl Provider {
 pub(super) enum Event {
     Thread(String),
     TurnStarted(String),
+    Rewound,
     Text {
         item: String,
         role: &'static str,

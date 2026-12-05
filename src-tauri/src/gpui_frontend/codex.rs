@@ -63,6 +63,7 @@ pub(super) async fn run(
     let compacting = prompt.compacts_context();
     let mut thread_id: Option<String> = None;
     let mut turn_id: Option<String> = None;
+    let mut replacement: Option<Value> = None;
     let mut steer_requests = HashMap::new();
     let mut request_id = 10_u64;
     while let Ok(message) = child.read().await {
@@ -318,8 +319,15 @@ pub(super) async fn run(
                 if let Some(tier) = tier {
                     params["serviceTier"] = json!(tier);
                 }
-                write(json!({"id":3,"method":"turn/start","params":params}))?;
-                started = true;
+                if prompt.rewrite.is_some() {
+                    replacement = Some(params);
+                    write(json!({"id":4,"method":"thread/turns/list","params":{
+                        "threadId":thread,"limit":100,"sortDirection":"desc","itemsView":"summary"
+                    }}))?;
+                } else {
+                    write(json!({"id":3,"method":"turn/start","params":params}))?;
+                    started = true;
+                }
             }
             Some(3) => {
                 if turn_id.is_none() {
@@ -328,6 +336,40 @@ pub(super) async fn run(
                         let _ = events.try_send(Ok(Event::TurnStarted(id.clone())));
                     }
                 }
+            }
+            Some(4) if replacement.is_some() => {
+                let target = prompt
+                    .rewrite
+                    .as_ref()
+                    .ok_or("The edited turn target is missing")?;
+                let latest = message["result"]["data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|turn| {
+                        turn["items"].as_array().is_some_and(|items| {
+                            items.iter().any(|item| item["type"] == "userMessage")
+                        })
+                    });
+                if latest.and_then(|turn| turn["id"].as_str())
+                    != Some(target.provider_turn.as_str())
+                {
+                    return Err(
+                        "The latest Codex turn no longer matches the message being edited".into(),
+                    );
+                }
+                write(json!({"id":5,"method":"thread/revert","params":{
+                    "threadId":thread_id,"beforeTurnId":target.provider_turn
+                }}))?;
+            }
+            Some(5) if replacement.is_some() => {
+                if message.get("result").is_none() {
+                    return Err("Codex did not confirm that it rewound the last turn".into());
+                }
+                let params = replacement.take().ok_or("The edited prompt is missing")?;
+                let _ = events.try_send(Ok(Event::Rewound));
+                write(json!({"id":3,"method":"turn/start","params":params}))?;
+                started = true;
             }
             _ => {}
         }

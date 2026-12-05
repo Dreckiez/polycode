@@ -12,6 +12,8 @@ pub(super) struct Recovery {
     base_len: usize,
     base_last_id: Option<String>,
     finished: bool,
+    #[serde(default)]
+    replace_from: Option<usize>,
 }
 
 impl Recovery {
@@ -42,6 +44,7 @@ impl Recovery {
             base_len,
             base_last_id,
             finished: false,
+            replace_from: None,
         }
     }
 
@@ -65,13 +68,17 @@ impl Recovery {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .skip(self.base_len)
+                .skip(self.replace_from.unwrap_or(self.base_len))
                 .cloned()
                 .chain(live)
                 .collect(),
         );
         journal.finished = finished;
         journal
+    }
+
+    pub(super) fn rewind_from(&mut self, start: usize) {
+        self.replace_from = Some(start);
     }
 
     pub(super) fn already_saved(&self, record: &SessionRecord) -> bool {
@@ -111,6 +118,9 @@ impl Recovery {
             return Err("The recovery copy is unreadable".into());
         };
         let mut blocks = prior;
+        if let Some(start) = self.replace_from {
+            blocks.truncate(start);
+        }
         blocks.append(tail);
         if !self.finished {
             blocks.push(json!({
