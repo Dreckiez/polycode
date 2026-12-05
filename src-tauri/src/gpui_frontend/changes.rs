@@ -14,6 +14,7 @@ use crate::fs::{self, GitDiffIndex, GitFileDiff};
 pub(super) struct Diff {
     pub(super) path: String,
     pub(super) staged: bool,
+    revision: Option<String>,
     contents: Option<GitFileDiff>,
     cancelled: Arc<AtomicBool>,
     original_syntax: Vec<Span>,
@@ -28,9 +29,10 @@ impl Drop for Diff {
 
 impl Workspace {
     pub(super) fn load_changes(&mut self, project: String, cx: &mut Context<Self>) {
+        self.prepare_source_control(&project, cx);
         self.request(
             move |_| {
-                let changes = tauri::async_runtime::block_on(fs::git_diff_files(project.clone()))?;
+                let changes = tauri::async_runtime::block_on(fs::git_diff_index(project.clone()))?;
                 Ok((project, changes))
             },
             |this, (project, changes), _| {
@@ -41,6 +43,20 @@ impl Workspace {
     }
 
     fn open_change(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
+        self.open_source_diff(path, staged, None, cx);
+    }
+
+    pub(super) fn open_commit_diff(&mut self, sha: String, path: String, cx: &mut Context<Self>) {
+        self.open_source_diff(path, false, Some(sha), cx);
+    }
+
+    fn open_source_diff(
+        &mut self,
+        path: String,
+        staged: bool,
+        revision: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.show_notes = false;
         self.settings_open = false;
         self.files.close();
@@ -49,6 +65,7 @@ impl Workspace {
         self.current_diff = Some(Diff {
             path: path.clone(),
             staged,
+            revision: revision.clone(),
             contents: None,
             cancelled: cancelled.clone(),
             original_syntax: Vec::new(),
@@ -58,11 +75,13 @@ impl Workspace {
         let load = cancelled.clone();
         self.request(
             move |_| {
-                let diff = tauri::async_runtime::block_on(fs::git_file_diff(
-                    project.clone(),
-                    path.clone(),
-                    staged,
-                ))?;
+                let diff = tauri::async_runtime::block_on(async {
+                    if let Some(sha) = revision {
+                        fs::git_commit_file_diff(project.clone(), sha, path).await
+                    } else {
+                        fs::git_file_diff(project.clone(), path, staged).await
+                    }
+                })?;
                 Ok((project, load, diff))
             },
             |this, (project, load, diff), cx| {
@@ -120,24 +139,6 @@ impl Workspace {
         .detach();
     }
 
-    fn stage_change(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
-        let project = self.project.clone();
-        self.request(
-            move |_| {
-                tauri::async_runtime::block_on(async {
-                    if staged {
-                        fs::git_unstage_file(project.clone(), path).await
-                    } else {
-                        fs::git_stage_file(project.clone(), path).await
-                    }
-                })?;
-                Ok(project)
-            },
-            |this, project, cx| this.load_changes(project, cx),
-            cx,
-        );
-    }
-
     pub(super) fn changes_tree(&self, cx: &mut Context<Self>) -> Div {
         div()
             .flex_1()
@@ -152,106 +153,134 @@ impl Workspace {
                     .items_center()
                     .justify_between()
                     .child(div().text_size(px(12.)).child("Source Control"))
+                    .child(
+                        control("git-history-toggle")
+                            .p_1()
+                            .text_xs()
+                            .child(if self.show_history() {
+                                "Changes"
+                            } else {
+                                "History"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_history(cx))),
+                    )
                     .child(control("refresh-changes").p_1().child("Refresh").on_click(
                         cx.listener(|this, _, _, cx| this.load_changes(this.project.clone(), cx)),
                     )),
             )
-            .when_some(
-                self.changes.get(&self.project),
-                |view, changes: &GitDiffIndex| {
-                    view.child(
-                        div()
-                            .id("changed-files")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .px_2()
-                            .py_1()
-                            .when(changes.files.is_empty(), |list| {
-                                list.child(
-                                    div()
-                                        .p_2()
-                                        .text_size(px(12.))
-                                        .text_color(rgb(0x999999))
-                                        .child("No changes"),
-                                )
-                            })
-                            .children([true, false].into_iter().map(|staged| {
-                                let files = changes.files.iter().filter(|entry| {
-                                    if staged {
-                                        entry.staged
-                                    } else {
-                                        entry.unstaged
-                                    }
-                                });
-                                div()
-                                    .child(
+            .when(self.show_history(), |view| {
+                view.child(self.history_panel(cx))
+            })
+            .when(!self.show_history(), |view| {
+                view.child(self.commit_controls(cx)).when_some(
+                    self.changes.get(&self.project),
+                    |view, changes: &GitDiffIndex| {
+                        view.child(
+                            div()
+                                .id("changed-files")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .px_2()
+                                .py_1()
+                                .when(changes.files.is_empty(), |list| {
+                                    list.child(
                                         div()
                                             .p_2()
-                                            .text_size(px(11.))
+                                            .text_size(px(12.))
                                             .text_color(rgb(0x999999))
-                                            .child(if staged {
-                                                "Staged changes"
-                                            } else {
-                                                "Changes"
-                                            }),
+                                            .child("No changes"),
                                     )
-                                    .children(files.map(|entry| {
-                                        let review = entry.relative.clone();
-                                        let path = review.clone();
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .rounded_md()
-                                            .child(
-                                                control(format!("change-{staged}-{review}"))
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .flex()
-                                                    .gap_1()
-                                                    .py_1()
-                                                    .px_2()
-                                                    .text_size(px(12.))
-                                                    .child(
-                                                        div()
-                                                            .truncate()
-                                                            .flex_1()
-                                                            .child(entry.relative.clone()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_color(rgb(0xc29955))
-                                                            .child(entry.status.clone()),
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.open_change(
-                                                                review.clone(),
-                                                                staged,
+                                })
+                                .children([true, false].into_iter().map(|staged| {
+                                    let files = changes.files.iter().filter(|entry| {
+                                        if staged {
+                                            entry.staged
+                                        } else {
+                                            entry.unstaged
+                                        }
+                                    });
+                                    div()
+                                        .child(
+                                            div()
+                                                .p_2()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(0x999999))
+                                                .child(if staged {
+                                                    "Staged changes"
+                                                } else {
+                                                    "Changes"
+                                                }),
+                                        )
+                                        .children(files.map(|entry| {
+                                            let review = entry.relative.clone();
+                                            let path = review.clone();
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .rounded_md()
+                                                .child(
+                                                    control(format!("change-{staged}-{review}"))
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .gap_1()
+                                                        .py_1()
+                                                        .px_2()
+                                                        .text_size(px(12.))
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .flex_1()
+                                                                .child(entry.relative.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_color(rgb(0xc29955))
+                                                                .child(entry.status.clone()),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.open_change(
+                                                                    review.clone(),
+                                                                    staged,
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    control(format!("stage-{staged}-{path}"))
+                                                        .p_1()
+                                                        .child(if staged { "−" } else { "+" })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.stage_path(
+                                                                    path.clone(),
+                                                                    staged,
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                )
+                                                .when(
+                                                    !staged
+                                                        && !self.source_control.busy(&self.project),
+                                                    |row| {
+                                                        row.child(
+                                                            self.discard_button(
+                                                                &entry.relative,
                                                                 cx,
-                                                            )
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                control(format!("stage-{staged}-{path}"))
-                                                    .p_1()
-                                                    .child(if staged { "−" } else { "+" })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.stage_change(
-                                                                path.clone(),
-                                                                staged,
-                                                                cx,
-                                                            )
-                                                        },
-                                                    )),
-                                            )
-                                    }))
-                            })),
-                    )
-                },
-            )
+                                                            ),
+                                                        )
+                                                    },
+                                                )
+                                        }))
+                                })),
+                        )
+                    },
+                )
+            })
     }
 
     pub(super) fn diff_view(&self, cx: &mut Context<Self>) -> Div {
@@ -274,13 +303,20 @@ impl Workspace {
                     .items_center()
                     .gap_2()
                     .child(div().flex_1().truncate().child(path))
-                    .child(div().text_size(px(11.)).text_color(rgb(0x999999)).child(
-                        if diff.staged {
-                            "Staged"
-                        } else {
-                            "Working tree"
-                        },
-                    ))
+                    .child(
+                        div().text_size(px(11.)).text_color(rgb(0x999999)).child(
+                            diff.revision
+                                .as_ref()
+                                .map(|sha| sha.chars().take(8).collect::<String>())
+                                .unwrap_or_else(|| {
+                                    if diff.staged {
+                                        "Staged".into()
+                                    } else {
+                                        "Working tree".into()
+                                    }
+                                }),
+                        ),
+                    )
                     .child(
                         control("close-change")
                             .p_1()

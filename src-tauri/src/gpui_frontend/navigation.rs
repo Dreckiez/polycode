@@ -1521,9 +1521,6 @@ impl Workspace {
                                 }
                             })),
                     )
-                    .when_some(session.branch.as_ref(), |footer, branch| {
-                        footer.child(div().truncate().max_w(px(170.)).child(branch.clone()))
-                    })
                     .when_some(
                         self.turns
                             .get(&session.id)
@@ -1540,6 +1537,14 @@ impl Workspace {
                     )
             })
             .child(div().flex_1())
+            .child(
+                self.branch_button(
+                    self.session
+                        .as_ref()
+                        .and_then(|session| session.branch.as_deref()),
+                    cx,
+                ),
+            )
             .child(
                 control("toggle-terminal")
                     .p_1()

@@ -23,6 +23,7 @@ mod questions;
 mod queue;
 mod rich_text;
 mod settings;
+mod source_control;
 mod syntax;
 mod terminal;
 mod updates;
@@ -122,6 +123,7 @@ struct Workspace {
     explorer: explorer::Explorer,
     next_folder_request: u64,
     changes: HashMap<String, crate::fs::GitDiffIndex>,
+    source_control: source_control::SourceControl,
     current_diff: Option<changes::Diff>,
     settings_open: bool,
     settings: settings::Settings,
@@ -178,6 +180,7 @@ impl Workspace {
             explorer: explorer::Explorer::default(),
             next_folder_request: 0,
             changes: HashMap::new(),
+            source_control: source_control::SourceControl::default(),
             current_diff: None,
             settings_open: false,
             settings: settings::Settings::default(),
@@ -282,6 +285,7 @@ impl Workspace {
     }
 
     fn open_project(&mut self, project: String, selected: Option<String>, cx: &mut Context<Self>) {
+        self.source_control.close_branch_menu();
         self.editor_search = None;
         let known = self
             .nav
@@ -952,6 +956,10 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &Back, window, cx| {
+                if this.source_control.close_branch_menu() {
+                    cx.notify();
+                    return;
+                }
                 if this.attachment_preview.take().is_some() {
                     cx.notify();
                     return;
@@ -1089,6 +1097,7 @@ impl Render for Workspace {
                         self.layout_with_dock(center, cx)
                     })
                     .children(self.account_menu(cx))
+                    .children(self.branch_menu(cx))
                     .child(self.footer(cx)),
             )
             .when_some(self.attachment_preview.clone(), |view, image| {

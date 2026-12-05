@@ -64,6 +64,13 @@ impl FileTab {
 }
 
 impl Files {
+    pub(super) fn reload_clean(&mut self, cx: &gpui::App) {
+        for tab in &mut self.tabs {
+            if !tab.dirty(cx) {
+                tab.content = FileContent::Unloaded;
+            }
+        }
+    }
     pub(super) fn state(&self) -> EditorState {
         let mut expanded: Vec<_> = self.expanded.iter().cloned().collect();
         expanded.sort();
@@ -551,7 +558,7 @@ impl Workspace {
     }
 
     pub(super) fn save_file(&mut self, cx: &mut Context<Self>) {
-        if self.explorer.is_busy(&self.project) {
+        if self.explorer.is_busy(&self.project) || self.source_control.busy(&self.project) {
             self.error = Some("Wait for the file operation to finish before saving".into());
             cx.notify();
             return;
