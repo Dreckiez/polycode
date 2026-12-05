@@ -5,7 +5,14 @@ use serde::Deserialize;
 use serde_json::Value;
 use tauri::Manager;
 
-use super::{control, files::Files, input::Input, terminal::Terminal, Workspace};
+use super::{
+    control,
+    files::Files,
+    input::Input,
+    panes::{Direction, Pane},
+    terminal::Terminal,
+    Workspace,
+};
 use crate::fs::{self, ProjectFile};
 use crate::session_store::{self, SessionSearchHit, SessionSearchOptions, SessionSummary};
 
@@ -19,6 +26,8 @@ actions!(
         Search,
         FindFile,
         SaveFile,
+        SplitRight,
+        SplitDown,
         Back
     ]
 );
@@ -32,6 +41,8 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-k", Search, Some("PolyCode")),
         KeyBinding::new("ctrl-p", FindFile, Some("PolyCode")),
         KeyBinding::new("ctrl-s", SaveFile, Some("PolyCode")),
+        KeyBinding::new("ctrl-d", SplitRight, Some("PolyCode")),
+        KeyBinding::new("ctrl-shift-d", SplitDown, Some("PolyCode")),
         KeyBinding::new("escape", Back, Some("PolyCode")),
     ]);
 }
@@ -47,7 +58,8 @@ pub(super) enum Sidebar {
 struct OpenTab {
     project: String,
     id: String,
-    title: String,
+    focused: String,
+    layout: Pane,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +78,7 @@ struct Snapshot {
 struct SnapshotTab {
     id: String,
     focused_id: String,
+    layout: Option<Pane>,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +98,7 @@ pub(super) struct ProjectSurfaces {
 
 pub(super) struct Navigation {
     tabs: Vec<OpenTab>,
+    titles: HashMap<String, String>,
     pub(super) projects: Vec<String>,
     project_sessions: HashMap<String, String>,
     pub(super) sidebar: Sidebar,
@@ -107,6 +121,7 @@ impl Navigation {
     pub(super) fn new() -> Self {
         Self {
             tabs: Vec::new(),
+            titles: HashMap::new(),
             projects: Vec::new(),
             project_sessions: HashMap::new(),
             sidebar: Sidebar::Sessions,
@@ -120,20 +135,56 @@ impl Navigation {
 
     pub(super) fn restore(&mut self, snapshot: &Value) -> Option<String> {
         let snapshot: Snapshot = serde_json::from_value(snapshot.clone()).ok()?;
+        let sessions: HashMap<_, _> = snapshot
+            .sessions
+            .iter()
+            .map(|session| (session.id.as_str(), session))
+            .collect();
         let mut active = None;
         for tab in snapshot.tabs {
-            let Some(session) = snapshot
-                .sessions
-                .iter()
-                .find(|session| session.id == tab.focused_id)
-            else {
+            let layout = tab
+                .layout
+                .unwrap_or_else(|| Pane::leaf(tab.focused_id.clone()));
+            let mut leaves = Vec::new();
+            layout.leaves(&mut leaves);
+            let Some(session) = sessions.get(tab.focused_id.as_str()).copied().or_else(|| {
+                leaves
+                    .iter()
+                    .find_map(|id| sessions.get(id.as_str()).copied())
+            }) else {
                 continue;
             };
-            self.remember_project(&session.cwd);
-            self.ensure_tab(&session.cwd, &session.id, Some(&session.title));
-            if tab.id == snapshot.active_tab_id {
-                active = Some(session.id.clone());
+            let project = &session.cwd;
+            let mut seen = std::collections::HashSet::new();
+            let Some(layout) = layout.retain(&mut |id| {
+                sessions
+                    .get(id)
+                    .is_some_and(|session| session.cwd == *project)
+                    && seen.insert(id.to_owned())
+                    && self.layout(id).is_none()
+            }) else {
+                continue;
+            };
+            let focused = if layout.contains(&tab.focused_id) {
+                tab.focused_id
+            } else {
+                layout.first_leaf().to_owned()
+            };
+            for id in leaves {
+                if let Some(session) = sessions.get(id.as_str()) {
+                    self.titles.insert(id, session.title.clone());
+                }
             }
+            self.remember_project(project);
+            if tab.id == snapshot.active_tab_id {
+                active = Some(focused.clone());
+            }
+            self.tabs.push(OpenTab {
+                project: project.clone(),
+                id: tab.id,
+                focused,
+                layout,
+            });
         }
         active
     }
@@ -149,38 +200,84 @@ impl Navigation {
     }
 
     pub(super) fn ensure_tab(&mut self, project: &str, id: &str, title: Option<&str>) {
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-            if let Some(title) = title {
-                tab.title = title.to_owned();
-            }
+        if let Some(title) = title {
+            self.set_title(id, title);
+        }
+        if self.layout(id).is_some() {
             return;
         }
         self.tabs.push(OpenTab {
             project: project.to_owned(),
-            id: id.to_owned(),
-            title: title.unwrap_or("Session").to_owned(),
+            id: uuid::Uuid::new_v4().to_string(),
+            focused: id.to_owned(),
+            layout: Pane::leaf(id.to_owned()),
         });
     }
 
-    pub(super) fn refresh_titles(&mut self, project: &str, sessions: &[SessionSummary]) {
-        for tab in self.tabs.iter_mut().filter(|tab| tab.project == project) {
-            if let Some(session) = sessions.iter().find(|session| session.id == tab.id) {
-                tab.title.clone_from(&session.title);
-            }
+    pub(super) fn refresh_titles(&mut self, sessions: &[SessionSummary]) {
+        for session in sessions {
+            self.set_title(&session.id, &session.title);
         }
     }
 
     pub(super) fn set_title(&mut self, id: &str, title: &str) {
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-            tab.title = title.to_owned();
+        self.titles.insert(id.to_owned(), title.to_owned());
+    }
+
+    pub(super) fn layout(&self, session: &str) -> Option<&Pane> {
+        self.tabs
+            .iter()
+            .find(|tab| tab.layout.contains(session))
+            .map(|tab| &tab.layout)
+    }
+
+    pub(super) fn layout_mut(&mut self, session: &str) -> Option<&mut Pane> {
+        self.tabs
+            .iter_mut()
+            .find(|tab| tab.layout.contains(session))
+            .map(|tab| &mut tab.layout)
+    }
+
+    pub(super) fn focus(&mut self, session: &str) {
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.layout.contains(session))
+        {
+            tab.focused = session.to_owned();
         }
+    }
+
+    fn remove_pane(&mut self, session: &str) -> Option<String> {
+        let index = self
+            .tabs
+            .iter()
+            .position(|tab| tab.layout.contains(session))?;
+        let tab = &mut self.tabs[index];
+        if let Some(layout) = tab.layout.clone().retain(&mut |id| id != session) {
+            if !layout.contains(&tab.focused) {
+                tab.focused = layout.first_leaf().to_owned();
+            }
+            tab.layout = layout;
+            return Some(tab.focused.clone());
+        }
+        let removed = self.tabs.remove(index);
+        self.neighbor(index, &removed.project)
+    }
+
+    fn neighbor(&self, index: usize, project: &str) -> Option<String> {
+        self.tabs[index..]
+            .iter()
+            .chain(self.tabs[..index].iter().rev())
+            .find(|tab| tab.project == project)
+            .map(|tab| tab.focused.clone())
     }
 
     pub(super) fn first_session(&self, project: &str) -> Option<String> {
         self.tabs
             .iter()
             .find(|tab| tab.project == project)
-            .map(|tab| tab.id.clone())
+            .map(|tab| tab.focused.clone())
     }
 
     pub(super) fn remember_active(&mut self, project: &str, active: Option<&str>) {
@@ -237,30 +334,82 @@ impl Workspace {
         }
     }
 
-    fn close_session_tab(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn close_workspace_tab(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(index) = self.nav.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
-        self.nav.tabs.remove(index);
+        let tab = self.nav.tabs.remove(index);
+        let mut leaves = Vec::new();
+        tab.layout.leaves(&mut leaves);
+        for leaf in leaves {
+            self.release_idle_pane(&leaf);
+        }
+        if self
+            .requested_session
+            .as_deref()
+            .is_some_and(|session| tab.layout.contains(session))
+        {
+            self.focus_after_close(self.nav.neighbor(index, &tab.project), cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_pane(&mut self, id: &str, cx: &mut Context<Self>) {
+        let next = self.nav.remove_pane(id);
+        self.release_idle_pane(id);
+        if self.requested_session.as_deref() == Some(id) {
+            self.focus_after_close(next, cx);
+        }
+        cx.notify();
+    }
+
+    fn release_idle_pane(&mut self, id: &str) {
         if !self.turns.contains_key(id) && !self.saving_sessions.contains(id) {
             self.session_cache.remove(id);
             self.transcript_lists.remove(id);
         }
-        if self.requested_session.as_deref() == Some(id) {
-            let neighbor = self.nav.tabs[index..]
-                .iter()
-                .chain(self.nav.tabs[..index].iter().rev())
-                .find(|tab| tab.project == self.project)
-                .map(|tab| tab.id.clone());
-            if let Some(neighbor) = neighbor {
-                self.open_session(neighbor, cx);
+    }
+
+    fn focus_after_close(&mut self, next: Option<String>, cx: &mut Context<Self>) {
+        if let Some(next) = next {
+            self.open_session(next, cx);
+        } else {
+            self.session = None;
+            self.requested_session = None;
+            self.beside = false;
+        }
+    }
+
+    pub(super) fn split_session(
+        &mut self,
+        session: Option<String>,
+        direction: Direction,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current) = self
+            .requested_session
+            .clone()
+            .filter(|id| self.nav.layout(id).is_some())
+        else {
+            if let Some(id) = session {
+                self.open_session(id, cx);
             } else {
-                self.session = None;
-                self.requested_session = None;
-                self.beside = false;
+                self.new_session(cx);
+            }
+            return;
+        };
+        let id = session.unwrap_or_else(|| self.create_session());
+        if !self
+            .nav
+            .layout(&current)
+            .is_some_and(|layout| layout.contains(&id))
+        {
+            self.nav.remove_pane(&id);
+            if let Some(layout) = self.nav.layout_mut(&current) {
+                layout.split_at(&current, id.clone(), direction);
             }
         }
-        cx.notify();
+        self.open_session(id, cx);
     }
 
     fn switch_sidebar(&mut self, sidebar: Sidebar, cx: &mut Context<Self>) {
@@ -507,11 +656,19 @@ impl Workspace {
                             .iter()
                             .filter(|tab| tab.project == self.project)
                             .map(|tab| {
-                                let select = tab.id.clone();
+                                let select = tab.focused.clone();
                                 let close = tab.id.clone();
-                                let active = self.requested_session.as_ref() == Some(&tab.id)
-                                    && !self.files.visible;
-                                let running = self.turns.contains_key(&tab.id);
+                                let active = self
+                                    .requested_session
+                                    .as_deref()
+                                    .is_some_and(|id| tab.layout.contains(id));
+                                let running = self.turns.keys().any(|id| tab.layout.contains(id));
+                                let title = self
+                                    .nav
+                                    .titles
+                                    .get(&tab.focused)
+                                    .map(String::as_str)
+                                    .unwrap_or("Session");
                                 div()
                                     .flex()
                                     .items_center()
@@ -528,9 +685,9 @@ impl Workspace {
                                             .p_1p5()
                                             .child(div().truncate().text_size(px(12.)).child(
                                                 if running {
-                                                    format!("• {}", tab.title)
+                                                    format!("• {title}")
                                                 } else {
-                                                    tab.title.clone()
+                                                    title.to_owned()
                                                 },
                                             ))
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -542,7 +699,7 @@ impl Workspace {
                                             .p_1p5()
                                             .child("×")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.close_session_tab(&close, cx)
+                                                this.close_workspace_tab(&close, cx)
                                             })),
                                     )
                             }),
@@ -796,13 +953,33 @@ impl Workspace {
                                     .when(show_menu, |item| {
                                         let pin = session.id.clone();
                                         let archive = session.id.clone();
+                                        let split = session.id.clone();
                                         item.child(
                                             div()
                                                 .flex()
+                                                .flex_wrap()
                                                 .gap_1()
                                                 .px_2()
                                                 .pb_1()
                                                 .text_size(px(11.))
+                                                .child(
+                                                    control(format!("split-existing-{split}"))
+                                                        .p_1()
+                                                        .child("Open to the right")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.split_session(
+                                                                    Some(split.clone()),
+                                                                    Direction::Right,
+                                                                    cx,
+                                                                );
+                                                                this.composer
+                                                                    .read(cx)
+                                                                    .focus_handle()
+                                                                    .focus(window, cx);
+                                                            },
+                                                        )),
+                                                )
                                                 .child(
                                                     control(format!("pin-{pin}"))
                                                         .p_1()
@@ -868,7 +1045,7 @@ impl Workspace {
             },
             |this, id, cx| {
                 this.sessions.retain(|session| session.id != id);
-                this.close_session_tab(&id, cx);
+                this.close_pane(&id, cx);
             },
             cx,
         );
@@ -899,9 +1076,11 @@ impl Workspace {
                         footer.child(div().truncate().max_w(px(170.)).child(branch.clone()))
                     })
                     .when_some(
-                        session
-                            .context_used
-                            .zip(session.context_window)
+                        self.turns
+                            .get(&session.id)
+                            .map_or(session.context_used.zip(session.context_window), |turn| {
+                                turn.session.context_used.zip(turn.session.context_window)
+                            })
                             .filter(|(_, total)| *total > 0),
                         |footer, (used, total)| {
                             footer.child(div().child(format!(
@@ -921,10 +1100,16 @@ impl Workspace {
     }
 
     pub(super) fn handle_close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.files.visible {
+        if self.files.visible && self.file_focus {
             self.close_active_file(window, cx);
-        } else if let Some(id) = self.requested_session.clone() {
-            self.close_session_tab(&id, cx);
+        } else if let Some(tab_id) = self.requested_session.as_deref().and_then(|id| {
+            self.nav
+                .tabs
+                .iter()
+                .find(|tab| tab.layout.contains(id))
+                .map(|tab| tab.id.clone())
+        }) {
+            self.close_workspace_tab(&tab_id, cx);
         }
     }
 }

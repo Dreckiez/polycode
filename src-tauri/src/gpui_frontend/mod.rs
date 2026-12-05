@@ -5,6 +5,8 @@ mod conversation;
 mod files;
 mod input;
 mod navigation;
+mod panes;
+mod rich_text;
 mod settings;
 mod terminal;
 mod updates;
@@ -14,8 +16,8 @@ use std::rc::Rc;
 
 use gpui::{
     div, list, prelude::*, px, rgb, size, App, Application, Bounds, Context, Div, ElementId,
-    Entity, FocusHandle, FollowMode, ListAlignment, ListState, PathPromptOptions, Role, Stateful,
-    TitlebarOptions, Window, WindowBounds, WindowOptions,
+    Entity, FocusHandle, FollowMode, ListAlignment, ListState, MouseButton, PathPromptOptions,
+    Role, Stateful, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use tauri::{AppHandle, Manager};
 
@@ -75,6 +77,10 @@ struct Workspace {
     composer: Entity<Input>,
     session_cache: HashMap<String, Rc<SessionRecord>>,
     transcript_lists: HashMap<String, ListState>,
+    loading_sessions: HashSet<String>,
+    missing_sessions: HashSet<String>,
+    sash_drag: Option<panes::SashDrag>,
+    rich_text: rich_text::Cache,
     drafts: HashMap<String, Entity<Input>>,
     turns: HashMap<String, conversation::ActiveTurn>,
     saving_sessions: HashSet<String>,
@@ -85,6 +91,7 @@ struct Workspace {
     show_notes: bool,
     beside: bool,
     files: files::Files,
+    file_focus: bool,
     file_context: Option<String>,
     changes: HashMap<String, crate::fs::GitDiffIndex>,
     current_diff: Option<changes::Diff>,
@@ -114,6 +121,10 @@ impl Workspace {
             composer: cx.new(|cx| Input::new(String::new(), cx)),
             session_cache: HashMap::new(),
             transcript_lists: HashMap::new(),
+            loading_sessions: HashSet::new(),
+            missing_sessions: HashSet::new(),
+            sash_drag: None,
+            rich_text: rich_text::Cache::default(),
             drafts: HashMap::new(),
             turns: HashMap::new(),
             saving_sessions: HashSet::new(),
@@ -124,6 +135,7 @@ impl Workspace {
             show_notes: false,
             beside: false,
             files: files::Files::default(),
+            file_focus: false,
             file_context: None,
             changes: HashMap::new(),
             current_diff: None,
@@ -233,7 +245,7 @@ impl Workspace {
                     .into_iter()
                     .filter(|session| !session.archived)
                     .collect();
-                this.nav.refresh_titles(&project, &this.sessions);
+                this.nav.refresh_titles(&this.sessions);
                 let selected = selected
                     .filter(|id| {
                         this.session_cache.contains_key(id)
@@ -271,38 +283,81 @@ impl Workspace {
         self.nav.close_overlays();
         self.settings_open = false;
         self.current_diff = None;
-        self.requested_session = Some(id.clone());
-        self.session = self.session_cache.get(&id).cloned();
         self.show_notes = false;
         self.files.close();
-        self.composer = self
-            .drafts
-            .entry(id.clone())
+        self.focus_pane(&id, cx);
+        let mut ids = Vec::new();
+        if let Some(layout) = self.nav.layout(&id) {
+            layout.leaves(&mut ids);
+        }
+        for id in &ids {
+            self.pane_input(id, cx);
+        }
+        self.load_panes(ids, cx);
+    }
+
+    fn pane_input(&mut self, id: &str, cx: &mut Context<Self>) -> Entity<Input> {
+        self.drafts
+            .entry(id.to_owned())
             .or_insert_with(|| cx.new(|cx| Input::new(String::new(), cx)))
-            .clone();
-        if self.session.is_some()
-            || self.turns.contains_key(&id)
-            || self.saving_sessions.contains(&id)
-        {
-            cx.notify();
+            .clone()
+    }
+
+    fn focus_pane(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.file_focus = false;
+        if self.requested_session.as_deref() != Some(id) {
+            self.sash_drag = None;
+        }
+        self.nav.focus(id);
+        self.requested_session = Some(id.to_owned());
+        self.session = self.session_cache.get(id).cloned();
+        self.composer = self.pane_input(id, cx);
+        cx.notify();
+    }
+
+    fn load_panes(&mut self, mut ids: Vec<String>, cx: &mut Context<Self>) {
+        ids.retain(|id| {
+            !self.session_cache.contains_key(id) && self.loading_sessions.insert(id.clone())
+        });
+        if ids.is_empty() {
             return;
+        }
+        for id in &ids {
+            self.missing_sessions.remove(id);
         }
         self.request(
             move |app| {
-                let session = session_store::session_get(app.state(), id.clone())?;
-                Ok((id, session))
+                Ok(ids
+                    .into_iter()
+                    .map(|id| {
+                        let session = session_store::session_get(app.state(), id.clone());
+                        (id, session)
+                    })
+                    .collect::<Vec<_>>())
             },
-            |this, (id, session), _| {
-                let session = session.map(Rc::new);
-                if let Some(session) = &session {
-                    this.nav.set_title(&session.id, &session.title);
-                    if this.requested_session.as_ref() == Some(&id) {
-                        this.session_cache
-                            .insert(session.id.clone(), session.clone());
+            |this, records, _| {
+                for (id, record) in records {
+                    this.loading_sessions.remove(&id);
+                    if this.nav.layout(&id).is_none() || this.session_cache.contains_key(&id) {
+                        continue;
                     }
-                }
-                if this.requested_session.as_ref() == Some(&id) {
-                    this.session = session;
+                    match record {
+                        Ok(Some(session)) => {
+                            this.nav.set_title(&id, &session.title);
+                            let session = Rc::new(session);
+                            if this.requested_session.as_ref() == Some(&id) {
+                                this.session = Some(session.clone());
+                            }
+                            this.session_cache.insert(id, session);
+                        }
+                        Ok(None) => {
+                            this.missing_sessions.insert(id);
+                        }
+                        Err(error) => {
+                            this.missing_sessions.insert(id);
+                            this.error = Some(error);
+                        }
+                    }
                 }
             },
             cx,
@@ -521,103 +576,166 @@ impl Workspace {
             })
     }
 
-    fn transcript(&mut self, cx: &mut Context<Self>) -> Div {
-        let Some(session) = self.session.clone() else {
-            return div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(div().text_lg().child("PolyCode"))
-                .child(
-                    control("empty-new-session")
-                        .child("New session")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.new_session(cx);
-                            this.composer.read(cx).focus_handle().focus(window, cx);
-                        })),
-                )
-                .child(
-                    control("empty-open-project")
-                        .child("Open project…")
-                        .on_click(cx.listener(|this, _, _, cx| this.choose_project(cx))),
-                );
-        };
-        let live = self.live_turn();
+    fn empty_transcript(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(div().text_lg().child("PolyCode"))
+            .child(
+                control("empty-new-session")
+                    .child("New session")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.new_session(cx);
+                        this.composer.read(cx).focus_handle().focus(window, cx);
+                    })),
+            )
+            .child(
+                control("empty-open-project")
+                    .child("Open project…")
+                    .on_click(cx.listener(|this, _, _, cx| this.choose_project(cx))),
+            )
+    }
+
+    fn transcript(&mut self, id: &str, closable: bool, cx: &mut Context<Self>) -> Div {
+        let layout_id = id.to_owned();
+        let focus_id = layout_id.clone();
+        let close_id = layout_id.clone();
+        let session = self.session_cache.get(id).cloned();
+        let heading = session
+            .as_ref()
+            .map(|session| session.title.clone())
+            .unwrap_or_else(|| {
+                if self.missing_sessions.contains(id) {
+                    "Conversation unavailable".into()
+                } else {
+                    "Loading conversation…".into()
+                }
+            });
+        let viewed = self.requested_session.as_deref() == Some(id);
+        let mut view = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .min_w_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if this.file_focus || this.requested_session.as_deref() != Some(&focus_id) {
+                        this.focus_pane(&focus_id, cx);
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_3()
+                    .h(px(33.))
+                    .flex()
+                    .gap_1()
+                    .items_center()
+                    .text_size(px(12.))
+                    .text_color(rgb(0xa1a1a1))
+                    .when(closable, |header| {
+                        header.bg(rgb(if viewed { 0x272727 } else { 0x1d1d1d }))
+                    })
+                    .child(div().flex_1().min_w_0().truncate().child(heading))
+                    .when(viewed, |header| {
+                        header
+                            .child(
+                                control(format!("split-right-{layout_id}"))
+                                    .p_1()
+                                    .child("Split right")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.split_session(None, panes::Direction::Right, cx);
+                                        this.composer.read(cx).focus_handle().focus(window, cx);
+                                    })),
+                            )
+                            .child(
+                                control(format!("split-down-{layout_id}"))
+                                    .p_1()
+                                    .child("Split down")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.split_session(None, panes::Direction::Down, cx);
+                                        this.composer.read(cx).focus_handle().focus(window, cx);
+                                    })),
+                            )
+                    })
+                    .when(closable, |header| {
+                        header.child(
+                            control(format!("close-pane-{layout_id}"))
+                                .px_2()
+                                .py_1()
+                                .aria_label("Close pane")
+                                .child("×")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.close_pane(&close_id, cx)
+                                })),
+                        )
+                    }),
+            );
+        let Some(session) = session else { return view };
+        let live = self.live_turn(id);
         let committed = session.blocks.as_array().map_or(0, Vec::len);
-        let count = committed + if live.is_some() { 2 } else { 0 };
-        let list_state = self
+        let count = committed + live.len();
+        let composer = self.composer_view(&session, cx);
+        let state = self
             .transcript_lists
-            .entry(session.id.clone())
+            .entry(layout_id.clone())
             .or_insert_with(|| {
                 let state = ListState::new(count, ListAlignment::Top, px(800.));
                 state.set_follow_mode(FollowMode::Tail);
                 state
             });
-        let previous = list_state.item_count();
+        let previous = state.item_count();
         if count > previous {
-            list_state.splice(previous..previous, count - previous);
+            state.splice(previous..previous, count - previous);
         } else if count < previous {
-            list_state.splice(count..previous, 0);
+            state.splice(count..previous, 0);
         }
-        let title = session.title.clone();
-        let transcript = list(list_state.clone(), move |index, _, _| {
-            if let Some(block) = session.blocks.get(index) {
-                let text = block["text"]
-                    .as_str()
-                    .filter(|text| !text.is_empty())
-                    .or_else(|| block["tool"]["title"].as_str())
-                    .unwrap_or_default();
-                if text.is_empty() {
-                    return div().h_0().into_any_element();
-                }
-                let role = match block["role"].as_str() {
-                    Some("user") => "You",
-                    Some("assistant") => "Assistant",
-                    Some("tool") => "Tool",
-                    Some("reasoning") => "Reasoning",
-                    _ => "Session",
-                };
-                return message_row(role, text.to_owned()).into_any_element();
-            }
-            if let Some((prompt, response)) = &live {
-                let row = if index == committed {
-                    message_row("You", prompt.clone())
-                } else {
-                    message_row("Assistant", response.clone())
-                };
-                return row.into_any_element();
+
+        let cache = self.rich_text.clone();
+        let app = self.backend.clone();
+        let workspace = cx.entity().downgrade();
+        let cwd = session
+            .worktree_cwd
+            .as_ref()
+            .unwrap_or(&session.cwd)
+            .clone();
+        let transcript = list(state.clone(), move |index, _, _| {
+            let key = format!("{layout_id}-{index}");
+            if let Some(block) = session
+                .blocks
+                .get(index)
+                .or_else(|| live.get(index.checked_sub(committed)?))
+            {
+                return div()
+                    .w_full()
+                    .px_4()
+                    .py_1()
+                    .child(rich_text::stored_message(
+                        &cache, &key, block, &cwd, &app, &workspace,
+                    ))
+                    .into_any_element();
             }
             div().h_0().into_any_element()
         });
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px_4()
-                    .h(px(33.))
-                    .flex()
-                    .items_center()
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(rgb(0xa1a1a1))
-                    .child(title),
-            )
+        view = view
             .child(transcript.flex_1().min_h_0())
-            .child(div().w_full().px_3().pb_3().child(self.composer_view(cx)))
+            .child(div().w_full().px_3().pb_3().child(composer));
+        view
     }
 }
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use navigation::{
-            Back, CloseTab, FindFile, NewTab, SaveFile, Search, ToggleSidebar, ToggleTerminal,
+            Back, CloseTab, FindFile, NewTab, SaveFile, Search, SplitDown, SplitRight,
+            ToggleSidebar, ToggleTerminal,
         };
         div()
             .key_context("PolyCode")
@@ -628,6 +746,21 @@ impl Render for Workspace {
             .bg(rgb(0x171717))
             .text_color(rgb(0xebebeb))
             .flex()
+            .on_mouse_move(
+                cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| this.move_sash(event, cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.sash_drag = None),
+            )
+            .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
+                this.split_session(None, panes::Direction::Right, cx);
+                this.composer.read(cx).focus_handle().focus(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SplitDown, window, cx| {
+                this.split_session(None, panes::Direction::Down, cx);
+                this.composer.read(cx).focus_handle().focus(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| {
                 this.new_session(cx);
                 this.composer.read(cx).focus_handle().focus(window, cx);
@@ -649,7 +782,7 @@ impl Render for Workspace {
                 cx.listener(|this, _: &FindFile, window, cx| this.open_file_picker(window, cx)),
             )
             .on_action(cx.listener(|this, _: &SaveFile, _, cx| {
-                if this.files.visible {
+                if this.files.visible && this.file_focus {
                     this.save_file(cx);
                 } else if this.show_notes || this.beside {
                     this.save_note(cx);
@@ -733,11 +866,36 @@ impl Render for Workspace {
                                 } else if self.show_notes {
                                     self.notes_view(cx)
                                 } else if self.files.visible {
-                                    self.files_view(cx)
+                                    if self.requested_session.is_some() {
+                                        div()
+                                            .size_full()
+                                            .flex()
+                                            .min_w_0()
+                                            .min_h_0()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .min_h_0()
+                                                    .child(self.workspace_panes(cx)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(gpui::relative(0.45))
+                                                    .flex_shrink_0()
+                                                    .min_w_0()
+                                                    .min_h_0()
+                                                    .border_l_1()
+                                                    .border_color(rgb(0x303030))
+                                                    .child(self.files_view(cx)),
+                                            )
+                                    } else {
+                                        self.files_view(cx)
+                                    }
                                 } else if self.current_diff.is_some() {
                                     self.diff_view(cx)
                                 } else {
-                                    self.transcript(cx)
+                                    self.workspace_panes(cx)
                                 },
                             ))
                             .when(
@@ -797,31 +955,6 @@ impl Render for Workspace {
                     .child(self.footer(cx)),
             )
     }
-}
-
-fn message_row(role: &str, text: String) -> Div {
-    div().w_full().px_4().py_2().child(
-        div()
-            .max_w(px(800.))
-            .w_full()
-            .mx_auto()
-            .p_3()
-            .rounded_md()
-            .when(role == "You", |row| row.bg(rgb(0x222222)))
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(0xa1a1a1))
-                    .child(role.to_owned()),
-            )
-            .child(
-                div()
-                    .pt_1()
-                    .line_height(px(20.))
-                    .text_size(px(14.))
-                    .child(text),
-            ),
-    )
 }
 
 fn control(id: impl Into<ElementId>) -> Stateful<Div> {

@@ -1,0 +1,577 @@
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    ops::Range,
+    rc::Rc,
+};
+
+use gpui::{
+    div, prelude::*, px, rgb, ClipboardItem, Div, FontStyle, FontWeight, HighlightStyle,
+    InteractiveText, StrikethroughStyle, StyledText, WeakEntity,
+};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use serde_json::Value;
+use tauri::AppHandle;
+use tauri_plugin_opener::OpenerExt;
+
+use super::{control, Workspace};
+
+#[derive(Clone, Default)]
+pub(super) struct Cache(Rc<RefCell<Memo>>);
+
+#[derive(Default)]
+struct Memo {
+    items: HashMap<String, (String, Rc<Vec<Block>>)>,
+    order: VecDeque<String>,
+}
+
+impl Cache {
+    fn markdown(&self, key: &str, text: &str) -> Rc<Vec<Block>> {
+        let mut cache = self.0.borrow_mut();
+        if let Some((previous, rendered)) = cache.items.get(key) {
+            if previous == text {
+                return rendered.clone();
+            }
+        }
+        let blocks = Rc::new(parse(text));
+        if text.len() <= 96 * 1024 {
+            if !cache.items.contains_key(key) {
+                cache.order.push_back(key.to_owned());
+            }
+            cache
+                .items
+                .insert(key.to_owned(), (text.to_owned(), blocks.clone()));
+            while cache.order.len() > 96 {
+                if let Some(old) = cache.order.pop_front() {
+                    cache.items.remove(&old);
+                }
+            }
+        }
+        blocks
+    }
+}
+
+enum Block {
+    Text {
+        text: Line,
+        heading: u8,
+        quote: bool,
+        indent: usize,
+    },
+    Code {
+        language: String,
+        text: String,
+    },
+    Table(Vec<Vec<Line>>),
+    Rule,
+}
+
+#[derive(Default)]
+struct Line {
+    text: String,
+    runs: Vec<(Range<usize>, HighlightStyle)>,
+    monospace: Vec<Range<usize>>,
+    links: Vec<(Range<usize>, String)>,
+}
+
+#[derive(Default)]
+struct Document {
+    blocks: Vec<Block>,
+    line: Line,
+    heading: u8,
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    quote: usize,
+    lists: Vec<Option<u64>>,
+    code: Option<String>,
+    link: Option<String>,
+    table: Option<Vec<Vec<Line>>>,
+    cells: Vec<Line>,
+}
+
+impl Document {
+    fn flush(&mut self) {
+        let text = std::mem::take(&mut self.line);
+        if let Some(language) = self.code.take() {
+            self.blocks.push(Block::Code {
+                language,
+                text: text.text,
+            });
+        } else if !text.text.is_empty() {
+            self.blocks.push(Block::Text {
+                text,
+                heading: self.heading,
+                quote: self.quote > 0,
+                indent: self.lists.len(),
+            });
+        }
+    }
+
+    fn push(&mut self, text: &str, code: bool) {
+        if text.is_empty() {
+            return;
+        }
+        let start = self.line.text.len();
+        self.line.text.push_str(text);
+        let range = start..self.line.text.len();
+        if self.code.is_some() {
+            return;
+        }
+        if code {
+            self.line.monospace.push(range.clone());
+        }
+        if let Some(link) = &self.link {
+            self.line.links.push((range.clone(), link.clone()));
+        }
+        if self.bold || self.italic || self.strike || code || self.link.is_some() {
+            self.line.runs.push((
+                range,
+                HighlightStyle {
+                    font_weight: self.bold.then_some(FontWeight::BOLD),
+                    font_style: self.italic.then_some(FontStyle::Italic),
+                    strikethrough: self.strike.then(|| StrikethroughStyle {
+                        thickness: px(1.),
+                        color: None,
+                    }),
+                    color: self.link.as_ref().map(|_| rgb(0x7dd3fc).into()),
+                    background_color: code.then(|| rgb(0x2c2c2c).into()),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+}
+
+fn parse(markdown: &str) -> Vec<Block> {
+    let mut doc = Document::default();
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    for event in Parser::new_ext(markdown, options) {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                doc.flush();
+                doc.heading = level as u8;
+            }
+            Event::Start(Tag::BlockQuote(_)) => {
+                doc.flush();
+                doc.quote += 1;
+            }
+            Event::Start(Tag::List(start)) => {
+                doc.flush();
+                doc.lists.push(start);
+            }
+            Event::Start(Tag::Item) => {
+                doc.flush();
+                let prefix = match doc.lists.last_mut() {
+                    Some(Some(next)) => {
+                        let prefix = format!("{next}.  ");
+                        *next += 1;
+                        prefix
+                    }
+                    _ => "•  ".into(),
+                };
+                doc.push(&prefix, false);
+            }
+            Event::Start(Tag::CodeBlock(which)) => {
+                doc.flush();
+                doc.code = Some(match which {
+                    CodeBlockKind::Indented => String::new(),
+                    CodeBlockKind::Fenced(info) => info
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                });
+            }
+            Event::Start(Tag::Table(_)) => {
+                doc.flush();
+                doc.table = Some(Vec::new());
+            }
+            Event::Start(Tag::Strong) => doc.bold = true,
+            Event::Start(Tag::Emphasis) => doc.italic = true,
+            Event::Start(Tag::Strikethrough) => doc.strike = true,
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                if url::Url::parse(&dest_url).is_ok_and(|url| {
+                    matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+                }) {
+                    doc.link = Some(dest_url.into_string());
+                }
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                doc.flush();
+                doc.heading = 0;
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                doc.flush();
+                doc.quote = doc.quote.saturating_sub(1);
+            }
+            Event::End(TagEnd::List(_)) => {
+                doc.flush();
+                doc.lists.pop();
+            }
+            Event::End(TagEnd::Paragraph | TagEnd::Item | TagEnd::CodeBlock) => doc.flush(),
+            Event::End(TagEnd::TableCell) => doc.cells.push(std::mem::take(&mut doc.line)),
+            Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
+                if let Some(rows) = &mut doc.table {
+                    rows.push(std::mem::take(&mut doc.cells));
+                }
+            }
+            Event::End(TagEnd::Table) => {
+                if let Some(rows) = doc.table.take() {
+                    doc.blocks.push(Block::Table(rows));
+                }
+            }
+            Event::End(TagEnd::Strong) => doc.bold = false,
+            Event::End(TagEnd::Emphasis) => doc.italic = false,
+            Event::End(TagEnd::Strikethrough) => doc.strike = false,
+            Event::End(TagEnd::Link) => doc.link = None,
+            Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
+                doc.push(&text, false)
+            }
+            Event::Code(text) => doc.push(&text, true),
+            Event::SoftBreak => doc.push(" ", false),
+            Event::HardBreak => doc.push("\n", false),
+            Event::Rule => {
+                doc.flush();
+                doc.blocks.push(Block::Rule);
+            }
+            Event::TaskListMarker(checked) => doc.push(if checked { "☑ " } else { "☐ " }, false),
+            _ => {}
+        }
+    }
+    doc.flush();
+    doc.blocks
+}
+
+fn line(text: &Line, id: String, app: &AppHandle) -> gpui::AnyElement {
+    let styled = StyledText::new(text.text.clone())
+        .with_highlights(text.runs.clone())
+        .with_font_family_overrides(
+            text.monospace
+                .iter()
+                .cloned()
+                .map(|range| (range, "Consolas".into())),
+        );
+    if text.links.is_empty() {
+        return styled.into_any_element();
+    }
+    let (ranges, urls): (Vec<_>, Vec<_>) = text.links.iter().cloned().unzip();
+    let app = app.clone();
+    InteractiveText::new(id, styled)
+        .on_click(ranges, move |index, _, _| {
+            if let Some(url) = urls.get(index) {
+                let _ = app.opener().open_url(url, None::<&str>);
+            }
+        })
+        .into_any_element()
+}
+
+fn markdown(cache: &Cache, key: &str, text: &str, app: &AppHandle) -> Div {
+    let document = cache.markdown(key, text);
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .min_w_0()
+        .children(document.iter().enumerate().map(|(index, block)| {
+            let id = format!("{key}-{index}");
+            match block {
+                Block::Text {
+                    text,
+                    heading,
+                    quote,
+                    indent,
+                } => div()
+                    .pl(px((*indent).min(6) as f32 * 12.))
+                    .when(*quote, |view| {
+                        view.border_l_2()
+                            .border_color(rgb(0x5c6470))
+                            .pl_3()
+                            .text_color(rgb(0xb8b8b8))
+                    })
+                    .when(*heading != 0, |view| {
+                        view.text_size(px(if *heading <= 2 { 19. } else { 15. }))
+                            .font_weight(FontWeight::BOLD)
+                    })
+                    .child(line(text, id, app)),
+                Block::Rule => div().h(px(1.)).bg(rgb(0x343434)).my_1(),
+                Block::Code { language, text } => {
+                    let contents = text.clone();
+                    div()
+                        .min_w_0()
+                        .rounded_md()
+                        .bg(rgb(0x202020))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_3()
+                                .text_sm()
+                                .text_color(rgb(0xaaaaaa))
+                                .child(if language.is_empty() {
+                                    "Code".to_owned()
+                                } else {
+                                    language.clone()
+                                })
+                                .child(
+                                    control(format!("copy-{id}")).py_1().child("Copy").on_click(
+                                        move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                contents.clone(),
+                                            ));
+                                        },
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(format!("code-{id}"))
+                                .overflow_x_scroll()
+                                .px_3()
+                                .pb_2()
+                                .whitespace_nowrap()
+                                .font_family("Consolas")
+                                .text_size(px(13.))
+                                .child(text.trim_end_matches('\n').to_owned()),
+                        )
+                }
+                Block::Table(rows) => div()
+                    .border_1()
+                    .border_color(rgb(0x363636))
+                    .rounded_md()
+                    .children(rows.iter().enumerate().map(|(row, cells)| {
+                        div()
+                            .flex()
+                            .border_b_1()
+                            .border_color(rgb(0x363636))
+                            .when(row == 0, |row| {
+                                row.bg(rgb(0x252525)).font_weight(FontWeight::BOLD)
+                            })
+                            .children(cells.iter().enumerate().map(|(column, cell)| {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py_1()
+                                    .border_r_1()
+                                    .border_color(rgb(0x363636))
+                                    .child(line(cell, format!("{id}-{row}-{column}"), app))
+                            }))
+                    })),
+            }
+        }))
+}
+
+pub(super) fn stored_message(
+    cache: &Cache,
+    key: &str,
+    block: &Value,
+    cwd: &str,
+    app: &AppHandle,
+    workspace: &WeakEntity<Workspace>,
+) -> Div {
+    if block["internal"].as_bool() == Some(true) {
+        return div().h_0();
+    }
+    let text = block["text"].as_str().unwrap_or_default();
+    let role = block["role"].as_str().unwrap_or_default();
+    let attachments = block["attachments"].as_array();
+    if role == "tool" {
+        let tool = &block["tool"];
+        let title = tool["title"]
+            .as_str()
+            .or_else(|| (!text.is_empty()).then_some(text))
+            .unwrap_or("Tool");
+        let status = tool["status"].as_str().unwrap_or_default();
+        let preview = &tool["preview"];
+        let path = preview["path"]
+            .as_str()
+            .and_then(|path| resolve_path(path, cwd));
+        let detail = tool["detail"].as_str().unwrap_or(text);
+        let workspace = workspace.clone();
+        return row("Tool").child(
+            div()
+                .p_2()
+                .bg(rgb(0x202020))
+                .rounded_md()
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().flex_1().min_w_0().truncate().child(title.to_owned()))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(0xa5a5a5))
+                                .child(status.to_owned()),
+                        )
+                        .when_some(path, |view, path| {
+                            view.child(
+                                control(format!("tool-open-{key}"))
+                                    .py_1()
+                                    .child("Open file")
+                                    .on_click(move |_, _, cx| {
+                                        let _ = workspace.update(cx, |view, cx| {
+                                            view.open_file(path.clone(), cx)
+                                        });
+                                    }),
+                            )
+                        }),
+                )
+                .when_some(preview["lines"].as_array(), |view, lines| {
+                    view.child(div().font_family("Consolas").text_size(px(12.)).children(
+                        lines.iter().take(12).filter_map(|line| {
+                            let text = line["text"].as_str()?;
+                            let color = match line["kind"].as_str() {
+                                Some("add") => 0x9cd3a0,
+                                Some("del") => 0xe39e9a,
+                                _ => 0xb6b6b6,
+                            };
+                            Some(
+                                div()
+                                    .truncate()
+                                    .text_color(rgb(color))
+                                    .child(text.to_owned()),
+                            )
+                        }),
+                    ))
+                })
+                .when(!detail.is_empty() && !preview["lines"].is_array(), |view| {
+                    view.child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(12.))
+                            .text_color(rgb(0xb6b6b6))
+                            .children(
+                                detail
+                                    .lines()
+                                    .take(8)
+                                    .map(|line| div().truncate().child(line.to_owned())),
+                            ),
+                    )
+                }),
+        );
+    }
+    if text.is_empty() && attachments.is_none_or(Vec::is_empty) {
+        return div().h_0();
+    }
+    let label = match role {
+        "user" => "You",
+        "assistant" => "Assistant",
+        "reasoning" => "Reasoning",
+        "plan" => "Plan",
+        "approval" => "Approval",
+        "status" => "Assistant",
+        _ => "Session",
+    };
+    let row = message(cache, key, label, text, app);
+    row.when_some(attachments, |row, attachments| {
+        row.child(
+            div().flex().flex_wrap().gap_1().pt_2().children(
+                attachments
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, attachment)| {
+                        let name = attachment["name"].as_str()?.to_owned();
+                        let workspace = workspace.clone();
+                        let path = attachment["path"]
+                            .as_str()
+                            .and_then(|path| resolve_path(path, cwd));
+                        let chip = div()
+                            .rounded_md()
+                            .bg(rgb(0x2b2b2b))
+                            .px_2()
+                            .py_1()
+                            .text_size(px(12.));
+                        Some(match path {
+                            Some(path) => chip.child(
+                                control(format!("attachment-{key}-{index}"))
+                                    .py_1()
+                                    .px_1()
+                                    .child(name)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = workspace.update(cx, |view, cx| {
+                                            view.open_file(path.clone(), cx)
+                                        });
+                                    }),
+                            ),
+                            None => chip.child(name),
+                        })
+                    }),
+            ),
+        )
+    })
+}
+
+fn resolve_path(path: &str, cwd: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    let expanded = crate::fs::expand_home(path);
+    if expanded.is_absolute() {
+        return Some(crate::fs::path_to_js(&expanded));
+    }
+    Some(crate::fs::path_to_js(
+        &crate::fs::expand_home(cwd).join(expanded),
+    ))
+}
+
+fn message(cache: &Cache, key: &str, role: &str, text: &str, app: &AppHandle) -> Div {
+    row(role).when(!text.is_empty(), |row| {
+        if matches!(role, "Assistant" | "Plan" | "Session") {
+            row.child(markdown(cache, key, text, app))
+        } else {
+            row.child(div().child(text.to_owned()))
+        }
+    })
+}
+
+fn row(role: &str) -> Div {
+    div()
+        .w_full()
+        .max_w(px(800.))
+        .mx_auto()
+        .px_4()
+        .py_2()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .rounded_md()
+        .when(role == "You", |row| row.bg(rgb(0x222222)))
+        .text_size(px(14.))
+        .line_height(px(20.))
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(0xa1a1a1))
+                .child(role.to_owned()),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_visible_markdown_without_turning_other_schemes_into_links() {
+        let blocks = parse("## Title\n\n**Bold** [docs](https://example.org) [local](file:///tmp/example)\n\n```rust\nfn main() {}\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |");
+        assert!(matches!(&blocks[0], Block::Text { heading: 2, .. }));
+        let Block::Text { text, .. } = &blocks[1] else {
+            panic!("expected paragraph")
+        };
+        assert_eq!(text.links.len(), 1);
+        assert!(text
+            .runs
+            .iter()
+            .any(|(_, style)| style.font_weight == Some(FontWeight::BOLD)));
+        assert!(
+            matches!(&blocks[2], Block::Code { language, text } if language == "rust" && text == "fn main() {}\n")
+        );
+        assert!(
+            matches!(&blocks[3], Block::Table(rows) if rows.len() == 2 && rows[1][0].text == "1")
+        );
+    }
+}

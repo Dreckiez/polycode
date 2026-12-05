@@ -270,6 +270,7 @@ impl Workspace {
         self.settings_open = false;
         self.current_diff = None;
         self.files.visible = true;
+        self.file_focus = true;
         self.files.active = Some(path.clone());
         for tab in self.files.tabs.iter_mut().filter(|tab| tab.path != path) {
             if let FileContent::Image(image) = &mut tab.content {
@@ -474,6 +475,12 @@ impl Workspace {
             .flex()
             .flex_col()
             .min_h_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.file_focus = true;
+                }),
+            )
             .child(
                 div()
                     .id("editor-tabs")

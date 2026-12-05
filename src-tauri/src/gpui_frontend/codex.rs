@@ -14,7 +14,24 @@ struct Output {
 
 pub(super) enum Event {
     Thread(String),
-    Text(String),
+    Text {
+        item: String,
+        role: &'static str,
+        text: String,
+        append: bool,
+    },
+    Tool {
+        item: String,
+        fields: Value,
+    },
+    ToolOutput {
+        item: String,
+        text: String,
+    },
+    Context {
+        used: Option<i64>,
+        window: Option<i64>,
+    },
     Approval {
         id: Value,
         description: String,
@@ -133,6 +150,7 @@ async fn run(
         .as_str()
         .filter(|tier| *tier != "default");
     let mut approvals = Vec::<(Value, Option<Value>)>::new();
+    let mut started = false;
     while let Ok(message) = inbox.recv().await {
         let message = match message {
             Message::Stop => return Ok(()),
@@ -202,13 +220,11 @@ async fn run(
                 }
                 continue;
             }
+            if !started {
+                continue;
+            }
             match method {
-                "item/agentMessage/delta" => {
-                    if let Some(text) = params["delta"].as_str() {
-                        let _ = events.try_send(Ok(Event::Text(text.to_owned())));
-                    }
-                }
-                "turn/completed" => {
+                "turn/completed" | "turn/aborted" => {
                     if params["turn"]["status"].as_str() == Some("failed") {
                         return Err(params["turn"]["error"]["message"]
                             .as_str()
@@ -217,7 +233,11 @@ async fn run(
                     }
                     return Ok(());
                 }
-                _ => {}
+                _ => {
+                    if let Some(event) = transcript_event(method, params) {
+                        let _ = events.try_send(Ok(event));
+                    }
+                }
             }
             continue;
         }
@@ -261,9 +281,119 @@ async fn run(
                     params["serviceTier"] = json!(tier);
                 }
                 write(json!({"id":3,"method":"turn/start","params":params}))?;
+                started = true;
             }
             _ => {}
         }
     }
     Ok(())
+}
+
+fn transcript_event(method: &str, params: &Value) -> Option<Event> {
+    let role = match method {
+        "item/agentMessage/delta" => Some("assistant"),
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => Some("reasoning"),
+        "item/plan/delta" => Some("plan"),
+        _ => None,
+    };
+    if let Some(role) = role {
+        return Some(Event::Text {
+            item: params["itemId"].as_str().unwrap_or(role).to_owned(),
+            role,
+            text: params["delta"].as_str()?.to_owned(),
+            append: true,
+        });
+    }
+    match method {
+        "thread/tokenUsage/updated" => {
+            let usage = &params["tokenUsage"];
+            Some(Event::Context {
+                used: usage["last"]["totalTokens"]
+                    .as_i64()
+                    .filter(|value| *value > 0),
+                window: usage["modelContextWindow"]
+                    .as_i64()
+                    .filter(|value| *value > 0),
+            })
+        }
+        "item/commandExecution/outputDelta" => Some(Event::ToolOutput {
+            item: params["itemId"].as_str()?.to_owned(),
+            text: params["delta"].as_str()?.to_owned(),
+        }),
+        "item/started" | "item/completed" => {
+            let item = &params["item"];
+            let id = item["id"].as_str()?;
+            let completed = method == "item/completed";
+            let item_type = item["type"].as_str()?;
+            let status = match item["status"].as_str() {
+                Some("failed" | "declined") => "failed",
+                Some("completed") => "completed",
+                _ if completed => "completed",
+                _ => "in_progress",
+            };
+            let fields = match item_type {
+                "agentMessage" | "plan" if completed => {
+                    return Some(Event::Text {
+                        item: id.to_owned(),
+                        role: if item_type == "plan" {
+                            "plan"
+                        } else {
+                            "assistant"
+                        },
+                        text: item["text"].as_str()?.to_owned(),
+                        append: false,
+                    })
+                }
+                "reasoning" if completed => {
+                    let text = item["summary"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(|part| part.as_str().or_else(|| part["text"].as_str()))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return Some(Event::Text {
+                        item: id.to_owned(),
+                        role: "reasoning",
+                        text,
+                        append: false,
+                    });
+                }
+                "commandExecution" => {
+                    let command = item["command"].as_str().unwrap_or("Shell");
+                    let output = item["aggregatedOutput"]
+                        .as_str()
+                        .or_else(|| item["output"].as_str());
+                    let mut fields = json!({"title":command,"kind":"execute","status":status});
+                    if let Some(output) = output.filter(|output| !output.is_empty()) {
+                        fields["detail"] = json!(output
+                            .get(..output.floor_char_boundary(8192))
+                            .unwrap_or(output));
+                    }
+                    fields
+                }
+                "fileChange" => {
+                    let first = &item["changes"][0];
+                    let path = first["path"].as_str();
+                    let diff = first["diff"].as_str().unwrap_or_default();
+                    let lines: Vec<_> = diff.lines().filter(|line| !line.starts_with("@@") && !line.starts_with("+++") && !line.starts_with("---"))
+                        .take(80).map(|line| json!({"text":line,"kind":if line.starts_with('+') { "add" } else if line.starts_with('-') { "del" } else { "context" }})).collect();
+                    json!({"title":path.map_or_else(|| "Edit file".to_owned(), |path| format!("Edit {path}")),
+                        "status":status,"kind":"edit","preview":{"kind":"write","path":path,"lines":lines}})
+                }
+                "mcpToolCall" => {
+                    json!({"title":format!("{}:{}",item["server"].as_str().unwrap_or("MCP"),item["tool"].as_str().unwrap_or("Tool")),
+                    "status":status,"kind":"other"})
+                }
+                "webSearch" => {
+                    json!({"title":item["query"].as_str().unwrap_or("Search"),"status":status,"kind":"search"})
+                }
+                _ => return None,
+            };
+            Some(Event::Tool {
+                item: id.to_owned(),
+                fields,
+            })
+        }
+        _ => None,
+    }
 }
