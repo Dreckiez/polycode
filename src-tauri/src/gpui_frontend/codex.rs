@@ -1,7 +1,10 @@
 use async_channel::Sender;
 use serde_json::{json, Value};
 
-use super::provider::{Child, Event, Message};
+use super::{
+    provider::{Child, Event, Message},
+    questions::Question,
+};
 use crate::session_store::SessionUpsert;
 
 pub(super) async fn run(
@@ -47,6 +50,7 @@ pub(super) async fn run(
         .as_str()
         .filter(|tier| *tier != "default");
     let mut approvals = Vec::<(Value, Option<Value>)>::new();
+    let mut questions = Vec::new();
     let mut started = false;
     while let Ok(message) = child.read().await {
         let message = match message {
@@ -68,6 +72,17 @@ pub(super) async fn run(
                 }
                 continue;
             }
+            Message::Answer { id, answers } => {
+                if let Some(index) = questions.iter().position(|request| *request == id) {
+                    questions.remove(index);
+                    let answers: serde_json::Map<String, Value> = answers
+                        .into_iter()
+                        .map(|answer| (answer.id, json!({"answers": answer.labels})))
+                        .collect();
+                    write(json!({"id":id,"result":{"answers":answers}}))?;
+                }
+                continue;
+            }
             Message::Stdout(line) => match serde_json::from_str::<Value>(&line) {
                 Ok(message) => message,
                 Err(_) => continue,
@@ -79,6 +94,31 @@ pub(super) async fn run(
             if !message["id"].is_null() {
                 let id = &message["id"];
                 match method {
+                    "item/tool/requestUserInput" => {
+                        let parsed = Question::parse(params);
+                        let supported = params["questions"].as_array().is_some_and(|raw| {
+                            !parsed.is_empty()
+                                && parsed.len() == raw.len()
+                                && raw.iter().all(|question| {
+                                    question["id"]
+                                        .as_str()
+                                        .is_some_and(|id| !id.trim().is_empty())
+                                        && question["question"].is_string()
+                                        && question["isSecret"] != true
+                                })
+                        });
+                        if !supported {
+                            write(
+                                json!({"id":id,"error":{"code":-32602,"message":"Unsupported or secret user input"}}),
+                            )?;
+                            continue;
+                        }
+                        questions.push(id.clone());
+                        let _ = events.try_send(Ok(Event::Questions {
+                            id: id.clone(),
+                            questions: parsed,
+                        }));
+                    }
                     "currentTime/read" => {
                         let now = std::time::UNIX_EPOCH
                             .elapsed()
@@ -139,6 +179,13 @@ pub(super) async fn run(
                 continue;
             }
             match method {
+                "serverRequest/resolved" => {
+                    let id = &params["requestId"];
+                    questions.retain(|request| request != id);
+                    approvals.retain(|(request, _)| request != id);
+                    let _ = events.try_send(Ok(Event::QuestionsClosed(id.clone())));
+                    let _ = events.try_send(Ok(Event::ApprovalClosed(id.clone())));
+                }
                 "turn/completed" | "turn/aborted" => {
                     if params["turn"]["status"].as_str() == Some("failed") {
                         return Err(params["turn"]["error"]["message"]

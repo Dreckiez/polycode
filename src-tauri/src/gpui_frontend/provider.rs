@@ -3,6 +3,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, EventId, Listener, Manager};
 
+use super::questions::{Answer, Question};
 use crate::{harness, session_store::SessionUpsert};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -83,6 +84,11 @@ pub(super) enum Event {
         permissions: Option<Value>,
     },
     ApprovalClosed(Value),
+    Questions {
+        id: Value,
+        questions: Vec<Question>,
+    },
+    QuestionsClosed(Value),
 }
 
 pub(super) enum Message {
@@ -90,6 +96,7 @@ pub(super) enum Message {
     Stderr(String),
     Ended(Option<i32>),
     Decide { id: Value, allow: bool },
+    Answer { id: Value, answers: Vec<Answer> },
     Stop,
 }
 
@@ -116,6 +123,10 @@ impl Turn {
 
     pub(super) fn stop(&self) {
         let _ = self.0.try_send(Message::Stop);
+    }
+
+    pub(super) fn answer(&self, id: Value, answers: Vec<Answer>) {
+        let _ = self.0.try_send(Message::Answer { id, answers });
     }
 }
 

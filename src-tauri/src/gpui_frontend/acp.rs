@@ -4,6 +4,7 @@ use async_channel::Sender;
 use serde_json::{json, Value};
 
 use super::provider::{Child, Event, Message, Provider};
+use super::questions::{Answer, Question};
 use crate::session_store::SessionUpsert;
 
 struct Permission {
@@ -18,6 +19,7 @@ struct Acp<'a> {
     mode: &'a str,
     thread: Option<String>,
     permission_requests: HashMap<Value, Permission>,
+    questions: HashMap<Value, Vec<Question>>,
     next_id: u64,
     stderr: Option<String>,
 }
@@ -61,6 +63,7 @@ pub(super) async fn run(
         mode,
         thread: None,
         permission_requests: HashMap::new(),
+        questions: HashMap::new(),
         next_id: 0,
         stderr: None,
     };
@@ -296,6 +299,11 @@ impl Acp<'_> {
                         self.emit(Event::ApprovalClosed(id));
                     }
                 }
+                Ok(Message::Answer { id, answers }) => {
+                    if let Some(questions) = self.questions.remove(&id) {
+                        self.respond_to_questions(&id, &questions, &answers)?;
+                    }
+                }
                 Ok(Message::Stop) => {
                     if let Some(thread) = &self.thread {
                         let _ = self.write(json!({
@@ -337,6 +345,18 @@ impl Acp<'_> {
         }
         if matches!(method, "_x.ai/exit_plan_mode" | "x.ai/exit_plan_mode") {
             return self.write(json!({"jsonrpc":"2.0","id":id,"result":{"outcome":"abandoned"}}));
+        }
+        if matches!(
+            method,
+            "cursor/ask_question" | "x.ai/ask_user_question" | "_x.ai/ask_user_question"
+        ) {
+            let questions = Question::parse(params);
+            if !live || questions.is_empty() {
+                return self.respond_to_questions(&id, &[], &[]);
+            }
+            self.questions.insert(id.clone(), questions.clone());
+            self.emit(Event::Questions { id, questions });
+            return Ok(());
         }
         if method != "session/request_permission" {
             return self.write(json!({
@@ -388,6 +408,49 @@ impl Acp<'_> {
             |id| json!({"outcome":"selected","optionId":id}),
         );
         self.write(json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}}))
+    }
+
+    fn respond_to_questions(
+        &self,
+        id: &Value,
+        questions: &[Question],
+        answers: &[Answer],
+    ) -> Result<(), Failure> {
+        let result = if self.provider == Provider::Cursor {
+            let choices: Vec<_> = questions
+                .iter()
+                .map(|question| {
+                    let selected = answers
+                        .iter()
+                        .find(|answer| answer.id == question.id)
+                        .map_or(&[][..], |answer| answer.selected.as_slice());
+                    json!({"questionId":question.id,"selectedOptionIds":selected})
+                })
+                .collect();
+            let outcome = if answers.iter().any(|answer| !answer.selected.is_empty()) {
+                json!({"outcome":"answered","answers":choices})
+            } else {
+                json!({"outcome":"skipped","reason":"User skipped"})
+            };
+            json!({"outcome":outcome})
+        } else if answers.is_empty() {
+            json!({"outcome":"skip_interview"})
+        } else {
+            let answers: serde_json::Map<String, Value> = questions
+                .iter()
+                .filter_map(|question| {
+                    let answer = answers.iter().find(|answer| answer.id == question.id)?;
+                    let value = if question.multiple {
+                        json!(answer.labels)
+                    } else {
+                        json!(answer.labels.first()?)
+                    };
+                    Some((question.prompt.clone(), value))
+                })
+                .collect();
+            json!({"outcome":"accepted","answers":answers})
+        };
+        self.write(json!({"jsonrpc":"2.0","id":id,"result":result}))
     }
 
     fn update(&self, params: &Value) {

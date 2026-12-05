@@ -79,7 +79,7 @@ pub(super) async fn run(
                 }
                 .into())
             }
-            Message::Decide { .. } => continue,
+            Message::Decide { .. } | Message::Answer { .. } => continue,
         };
         match event["event"].as_str() {
             Some("init") => {

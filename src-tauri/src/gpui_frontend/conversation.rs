@@ -8,6 +8,7 @@ use super::{
     input::Input,
     navigation::provider_name,
     provider::{self, Provider},
+    questions::QuestionForm,
     Workspace,
 };
 use crate::session_store::{self, SessionRecord, SessionUpsert};
@@ -17,6 +18,7 @@ pub(super) struct ActiveTurn {
     pub(super) process: provider::Turn,
     output: Vec<LiveItem>,
     approvals: Vec<(Value, String)>,
+    pub(super) questions: Vec<QuestionForm>,
 }
 
 struct LiveItem {
@@ -62,7 +64,7 @@ impl ActiveTurn {
             .expect("the transcript item was just inserted")
     }
 
-    fn receive(&mut self, event: provider::Event) {
+    fn receive(&mut self, event: provider::Event, cx: &mut Context<Workspace>) {
         match event {
             provider::Event::Thread(id) => self.session.provider_session_id = Some(id),
             provider::Event::Text {
@@ -128,6 +130,11 @@ impl ActiveTurn {
             provider::Event::ApprovalClosed(id) => {
                 self.approvals.retain(|(request, _)| *request != id)
             }
+            provider::Event::Questions { id, questions } => {
+                self.questions.retain(|form| form.id != id);
+                self.questions.push(QuestionForm::new(id, questions, cx));
+            }
+            provider::Event::QuestionsClosed(id) => self.questions.retain(|form| form.id != id),
         }
     }
 }
@@ -229,6 +236,7 @@ impl Workspace {
                 process,
                 output: Vec::new(),
                 approvals: Vec::new(),
+                questions: Vec::new(),
             },
         );
         cx.spawn(async move |view, cx| {
@@ -241,7 +249,7 @@ impl Workspace {
                             match event {
                                 Ok(event) => {
                                     if let Some(turn) = view.turns.get_mut(&id) {
-                                        turn.receive(event);
+                                        turn.receive(event, cx);
                                     }
                                 }
                                 Err(error) => view.error = Some(error),
@@ -374,6 +382,9 @@ impl Workspace {
                                 ))
                         }),
                 )
+                .when_some(turn.questions.first(), |view, form| {
+                    view.child(form.render(&session.id, cx))
+                })
                 .child(control("stop-turn").child("Stop").on_click(cx.listener(
                     move |this, _, _, _| {
                         if let Some(turn) = this.turns.get(&session_id) {

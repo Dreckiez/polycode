@@ -4,6 +4,7 @@ use async_channel::Sender;
 use serde_json::{json, Value};
 
 use super::provider::{Child, Event, Message};
+use super::questions::Question;
 use crate::session_store::SessionUpsert;
 
 pub(super) async fn run(
@@ -92,6 +93,7 @@ pub(super) async fn run(
     let mut assistant_seen = false;
     let mut assistant_message = String::new();
     let mut approvals = HashMap::<String, Value>::new();
+    let mut questions = HashMap::<String, (Value, Vec<Question>)>::new();
     let mut tools = HashMap::<String, Value>::new();
 
     while let Ok(message) = child.read().await {
@@ -107,6 +109,27 @@ pub(super) async fn run(
                 if let Some(id) = id.as_str() {
                     if let Some(input) = approvals.remove(id) {
                         child.write(approval_response(id, allow, input))?;
+                    }
+                }
+                continue;
+            }
+            Message::Answer { id, answers } => {
+                if let Some(id) = id.as_str() {
+                    if let Some((input, request)) = questions.remove(id) {
+                        let responses: serde_json::Map<String, Value> = request
+                            .into_iter()
+                            .filter_map(|question| {
+                                let answer =
+                                    answers.iter().find(|answer| answer.id == question.id)?;
+                                Some((question.prompt, json!(answer.labels.join(", "))))
+                            })
+                            .collect();
+                        let allow = !responses.is_empty();
+                        child.write(approval_response(
+                            id,
+                            allow,
+                            json!({"questions":input["questions"],"answers":responses}),
+                        ))?;
                     }
                 }
                 continue;
@@ -155,7 +178,16 @@ pub(super) async fn run(
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 if name == "AskUserQuestion" {
-                    child.write(approval_response(id, false, input))?;
+                    let parsed = Question::parse(&input);
+                    if parsed.is_empty() {
+                        child.write(approval_response(id, false, input))?;
+                    } else {
+                        questions.insert(id.to_owned(), (input, parsed.clone()));
+                        let _ = events.try_send(Ok(Event::Questions {
+                            id: json!(id),
+                            questions: parsed,
+                        }));
+                    }
                 } else if session.runtime_mode == "full-access" {
                     child.write(approval_response(id, true, input))?;
                 } else {
@@ -180,6 +212,9 @@ pub(super) async fn run(
                 if let Some(id) = event["request_id"].as_str() {
                     if approvals.remove(id).is_some() {
                         let _ = events.try_send(Ok(Event::ApprovalClosed(json!(id))));
+                    }
+                    if questions.remove(id).is_some() {
+                        let _ = events.try_send(Ok(Event::QuestionsClosed(json!(id))));
                     }
                 }
             }

@@ -12,6 +12,7 @@ mod panes;
 mod preferences;
 mod profile_login;
 mod provider;
+mod questions;
 mod rich_text;
 mod settings;
 mod syntax;
