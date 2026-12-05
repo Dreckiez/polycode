@@ -542,7 +542,7 @@ impl Workspace {
             .settings
             .account(&self.project, provider.id())
             .filter(|account| account != "default");
-        self.settings.set_preferred_provider(provider);
+        self.prefer_provider(provider, cx);
         let title = format!("New {} session", provider_name(provider.id()));
         self.update_session_options(id, cx, |record| {
             if record.provider_session_id.is_none()

@@ -212,6 +212,23 @@ pub(super) fn start(
     let (child, turn) = Child::new(app, provider);
     let (events, delivered) = async_channel::unbounded();
     tauri::async_runtime::spawn(async move {
+        match harness::provider_account_dir(
+            &child.app,
+            provider.id(),
+            session.provider_account_id.as_deref(),
+        ) {
+            Ok(Some(path)) if !path.is_dir() => {
+                let _ = events.try_send(Err(
+                    "This conversation uses a provider account that is no longer available".into(),
+                ));
+                return;
+            }
+            Err(error) => {
+                let _ = events.try_send(Err(error));
+                return;
+            }
+            _ => {}
+        }
         let result = match provider {
             Provider::Codex => super::codex::run(child, session, prompt, &events).await,
             Provider::Antigravity => super::antigravity::run(child, session, prompt, &events).await,

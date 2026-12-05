@@ -8,6 +8,8 @@ mod files;
 mod input;
 mod navigation;
 mod panes;
+mod preferences;
+mod profile_login;
 mod provider;
 mod rich_text;
 mod settings;
@@ -172,6 +174,7 @@ impl Workspace {
             },
             cx,
         );
+        this.load_preferences(cx);
         this.load_accounts(cx);
         updates::check(cx);
         this
@@ -959,6 +962,7 @@ impl Render for Workspace {
                             )
                         },
                     )
+                    .children(self.account_menu(cx))
                     .child(self.footer(cx)),
             )
     }

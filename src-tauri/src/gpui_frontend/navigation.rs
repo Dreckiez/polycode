@@ -1065,12 +1065,25 @@ impl Workspace {
             .border_t_1()
             .border_color(rgb(0x2b2b2b))
             .when_some(self.session.as_ref(), |footer, session| {
+                let provider = super::provider::Provider::parse(&session.harness);
+                let account =
+                    self.account_label(&session.harness, session.provider_account_id.as_deref());
                 footer
                     .child(
                         control("usage-chip")
                             .p_1()
-                            .child(provider_name(&session.harness).to_owned())
-                            .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                            .child(if provider.is_some() {
+                                format!("{} · {account}", provider_name(&session.harness))
+                            } else {
+                                provider_name(&session.harness).to_owned()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(provider) = provider {
+                                    this.toggle_account_menu(provider, cx);
+                                } else {
+                                    this.open_settings(cx);
+                                }
+                            })),
                     )
                     .when_some(session.branch.as_ref(), |footer, branch| {
                         footer.child(div().truncate().max_w(px(170.)).child(branch.clone()))

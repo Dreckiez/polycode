@@ -1,0 +1,126 @@
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+};
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager};
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct Preferences {
+    pub(super) labels: BTreeMap<String, BTreeMap<String, String>>,
+    pub(super) accounts: BTreeMap<String, BTreeMap<String, String>>,
+    pub(super) preferred_provider: Option<String>,
+}
+
+impl Preferences {
+    pub(super) fn account(&self, project: &str, provider: &str) -> Option<String> {
+        self.accounts
+            .get(&project_key(project))?
+            .get(provider)
+            .cloned()
+    }
+
+    pub(super) fn select(&mut self, project: &str, provider: &str, id: &str) {
+        self.accounts
+            .entry(project_key(project))
+            .or_default()
+            .insert(provider.into(), id.into());
+    }
+
+    pub(super) fn remove(&mut self, provider: &str, id: &str) {
+        if let Some(labels) = self.labels.get_mut(provider) {
+            labels.remove(id);
+        }
+        self.accounts.retain(|_, selected| {
+            if selected
+                .get(provider)
+                .is_some_and(|selected| selected == id)
+            {
+                selected.remove(provider);
+            }
+            !selected.is_empty()
+        });
+    }
+
+    pub(super) fn label(&self, provider: &str, id: &str) -> String {
+        self.labels
+            .get(provider)
+            .and_then(|labels| labels.get(id))
+            .cloned()
+            .unwrap_or_else(|| {
+                if id == "default" {
+                    "Default account".into()
+                } else {
+                    format!(
+                        "Profile {}",
+                        id.trim_start_matches("account-")
+                            .chars()
+                            .take(8)
+                            .collect::<String>()
+                    )
+                }
+            })
+    }
+
+    pub(super) fn rename(&mut self, provider: &str, id: &str, label: String) {
+        self.labels
+            .entry(provider.into())
+            .or_default()
+            .insert(id.into(), label);
+    }
+}
+
+fn project_key(project: &str) -> String {
+    let project = project.trim();
+    if project.is_empty() {
+        return "~".into();
+    }
+    project
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn path(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map(|path| path.join("gpui-preferences.json"))
+        .map_err(|error| error.to_string())
+}
+
+pub(super) fn load(app: &AppHandle) -> Result<Preferences, String> {
+    match std::fs::read(path(app)?) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Preferences::default()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub(super) fn save(
+    app: &AppHandle,
+    settings: Preferences,
+    requested: Arc<AtomicU64>,
+    revision: u64,
+) -> Result<(), String> {
+    static WRITE: Mutex<()> = Mutex::new(());
+    let _write = WRITE
+        .lock()
+        .map_err(|_| "Settings storage is unavailable")?;
+    if requested.load(Ordering::Acquire) != revision {
+        return Ok(());
+    }
+    let path = path(app)?;
+    let directory = path.parent().ok_or("Settings directory is missing")?;
+    std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    let content = serde_json::to_string_pretty(&settings).map_err(|error| error.to_string())?;
+    tauri::async_runtime::block_on(crate::fs::write_text_file(
+        crate::fs::path_to_js(&path),
+        content,
+    ))
+}

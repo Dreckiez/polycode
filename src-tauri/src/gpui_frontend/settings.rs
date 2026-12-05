@@ -1,18 +1,52 @@
-use std::{collections::HashMap, path::Path};
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
-use gpui::{div, prelude::*, px, rgb, Context, Div};
+use gpui::{div, prelude::*, px, rgb, Context, Div, Entity, PromptLevel, Task, Window};
 use tauri::Manager;
 
-use super::{control, navigation::provider_name, provider::Provider, Workspace};
-use crate::session_store::{self, SessionSummary};
+use super::{
+    control,
+    input::Input,
+    navigation::provider_name,
+    preferences::{self, Preferences},
+    profile_login,
+    provider::{Provider, Turn},
+    Workspace,
+};
+use crate::{
+    harness,
+    session_store::{self, SessionSummary},
+};
 
 #[derive(Default)]
 pub(super) struct Settings {
     section: Section,
     profiles: Option<Vec<ProviderEntry>>,
-    accounts: HashMap<(String, &'static str), String>,
     archived: Vec<SessionSummary>,
-    preferred_provider: Option<Provider>,
+    preferences: Preferences,
+    revision: Arc<AtomicU64>,
+    account_editor: Option<AccountEditor>,
+    login: Option<PendingLogin>,
+    login_timer: Option<Task<()>>,
+    account_menu: Option<Provider>,
+}
+
+struct AccountEditor {
+    provider: Provider,
+    id: Option<String>,
+    name: Entity<Input>,
+}
+
+struct PendingLogin {
+    id: String,
+    turn: Turn,
+    timed_out: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -29,7 +63,10 @@ struct ProviderEntry {
 
 impl Settings {
     pub(super) fn preferred_provider(&self) -> Provider {
-        self.preferred_provider
+        self.preferences
+            .preferred_provider
+            .as_deref()
+            .and_then(Provider::parse)
             .or_else(|| {
                 self.available()
                     .find(|provider| *provider == Provider::Codex)
@@ -38,25 +75,263 @@ impl Settings {
             .unwrap_or(Provider::Codex)
     }
 
-    pub(super) fn set_preferred_provider(&mut self, provider: Provider) {
-        self.preferred_provider = Some(provider);
-    }
     pub(super) fn available(&self) -> impl Iterator<Item = Provider> + '_ {
         self.profiles.iter().flatten().map(|entry| entry.provider)
     }
 
     pub(super) fn account(&self, project: &str, provider: &'static str) -> Option<String> {
-        self.accounts.get(&(project.to_owned(), provider)).cloned()
+        let id = self.preferences.account(project, provider)?;
+        if let Some(profiles) = &self.profiles {
+            if !profiles
+                .iter()
+                .any(|entry| entry.provider.id() == provider && entry.profiles.contains(&id))
+            {
+                return None;
+            }
+        }
+        Some(id)
     }
 }
 
 impl Workspace {
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.nav.close_overlays();
+        self.settings.account_menu = None;
         self.settings_open = true;
         self.settings.section = Section::Accounts;
         self.load_accounts(cx);
         cx.notify();
+    }
+
+    pub(super) fn load_preferences(&mut self, cx: &mut Context<Self>) {
+        self.request(
+            |app| preferences::load(&app),
+            |this, preferences, _| {
+                if this.settings.revision.load(Ordering::Acquire) == 0 {
+                    this.settings.preferences = preferences;
+                }
+            },
+            cx,
+        );
+    }
+
+    fn save_preferences(&mut self, cx: &mut Context<Self>) {
+        let requested = self.settings.revision.clone();
+        let revision = requested.fetch_add(1, Ordering::AcqRel) + 1;
+        let data = self.settings.preferences.clone();
+        self.request(
+            move |app| preferences::save(&app, data, requested, revision),
+            |_, (), _| {},
+            cx,
+        );
+    }
+
+    pub(super) fn prefer_provider(&mut self, provider: Provider, cx: &mut Context<Self>) {
+        self.settings.preferences.preferred_provider = Some(provider.id().into());
+        self.save_preferences(cx);
+    }
+
+    fn select_account(&mut self, provider: Provider, id: &str, cx: &mut Context<Self>) {
+        self.settings
+            .preferences
+            .select(&self.project, provider.id(), id);
+        self.settings.account_menu = None;
+        self.save_preferences(cx);
+        cx.notify();
+    }
+
+    fn edit_account(
+        &mut self,
+        provider: Provider,
+        id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.login.is_some() {
+            return;
+        }
+        let label = id
+            .as_deref()
+            .map(|id| self.settings.preferences.label(provider.id(), id))
+            .unwrap_or_default();
+        let input = cx.new(|cx| Input::new(label, cx));
+        input.read(cx).focus_handle().focus(window, cx);
+        self.settings.account_editor = Some(AccountEditor {
+            provider,
+            id,
+            name: input,
+        });
+        cx.notify();
+    }
+
+    fn submit_account(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.settings.account_editor.as_ref() else {
+            return;
+        };
+        let label = editor
+            .name
+            .read(cx)
+            .text()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(48)
+            .collect::<String>();
+        if label.is_empty() {
+            return;
+        }
+        let provider = editor.provider;
+        if let Some(id) = editor.id.clone() {
+            self.settings.preferences.rename(provider.id(), &id, label);
+            self.settings.account_editor = None;
+            self.save_preferences(cx);
+            cx.notify();
+        } else {
+            self.sign_in(
+                provider,
+                format!("account-{}", uuid::Uuid::new_v4()),
+                Some(label),
+                cx,
+            );
+        }
+    }
+
+    fn sign_in(
+        &mut self,
+        provider: Provider,
+        account: String,
+        label: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.login.is_some() {
+            return;
+        }
+        let operation = uuid::Uuid::new_v4().to_string();
+        let (turn, completion) = profile_login::start(
+            self.backend.clone(),
+            provider,
+            account.clone(),
+            label.is_some(),
+        );
+        self.settings.login = Some(PendingLogin {
+            id: operation.clone(),
+            turn,
+            timed_out: false,
+        });
+        self.error = None;
+        let timeout = cx.background_executor().timer(Duration::from_secs(600));
+        let timer_id = operation.clone();
+        self.settings.login_timer = Some(cx.spawn(async move |workspace, cx| {
+            timeout.await;
+            let _ = workspace.update(cx, |workspace, cx| {
+                if let Some(login) = workspace
+                    .settings
+                    .login
+                    .as_mut()
+                    .filter(|login| login.id == timer_id)
+                {
+                    login.timed_out = true;
+                    login.turn.stop();
+                    cx.notify();
+                }
+            });
+        }));
+        cx.spawn(async move |workspace, cx| {
+            let result = completion
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err("Sign-in ended unexpectedly".into()));
+            let _ = workspace.update(cx, |workspace, cx| {
+                if !workspace
+                    .settings
+                    .login
+                    .as_ref()
+                    .is_some_and(|login| login.id == operation)
+                {
+                    return;
+                }
+                let timed_out = workspace
+                    .settings
+                    .login
+                    .take()
+                    .is_some_and(|login| login.timed_out);
+                workspace.settings.login_timer = None;
+                match result {
+                    Ok(()) => {
+                        if let Some(label) = label {
+                            workspace
+                                .settings
+                                .preferences
+                                .rename(provider.id(), &account, label);
+                            workspace.settings.account_editor = None;
+                            workspace.save_preferences(cx);
+                        }
+                        workspace.load_accounts(cx);
+                    }
+                    Err(error) => {
+                        workspace.error = Some(if timed_out {
+                            "Browser sign-in timed out".into()
+                        } else {
+                            error
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn confirm_remove_account(
+        &mut self,
+        provider: Provider,
+        account: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if account == "default" || self.settings.login.is_some() {
+            return;
+        }
+        let label = self.settings.preferences.label(provider.id(), &account);
+        let prompt = window.prompt(PromptLevel::Warning, &format!("Remove {label}?"),
+            Some("This removes the local sign-in and stops turns using this account. Conversation history stays available."),
+            &["Cancel", "Remove account"], cx);
+        cx.spawn(async move |workspace, cx| {
+            if matches!(prompt.await, Ok(1)) {
+                let _ = workspace.update(cx, |workspace, cx| {
+                    workspace.remove_account(provider, account, cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn remove_account(&mut self, provider: Provider, account: String, cx: &mut Context<Self>) {
+        let id = provider.id();
+        self.request(
+            move |app| {
+                harness::provider_account_remove(
+                    app.clone(),
+                    app.state(),
+                    id.into(),
+                    account.clone(),
+                )?;
+                Ok(account)
+            },
+            move |this, account, cx| {
+                this.settings.preferences.remove(id, &account);
+                if this.settings.account_editor.as_ref().is_some_and(|editor| {
+                    editor.provider == provider && editor.id.as_ref() == Some(&account)
+                }) {
+                    this.settings.account_editor = None;
+                }
+                this.save_preferences(cx);
+                this.load_accounts(cx);
+            },
+            cx,
+        );
     }
 
     pub(super) fn load_accounts(&mut self, cx: &mut Context<Self>) {
@@ -181,7 +456,7 @@ impl Workspace {
     }
 
     fn accounts_view(&self, cx: &mut Context<Self>) -> Div {
-        let mut view = div()
+        let view = div()
             .flex()
             .flex_col()
             .gap_3()
@@ -189,12 +464,30 @@ impl Workspace {
         let Some(providers) = &self.settings.profiles else {
             return view.child("Detecting installed CLIs…");
         };
-        if providers.is_empty() {
-            view = view.child("No CLI with account profiles was detected.");
-        }
-        view.children(providers.iter().map(|provider| {
-            let id = provider.provider.id();
-            let selected = self
+        let signing_in = self.settings.login.is_some();
+        view.when(providers.is_empty(), |view| {
+            view.child("No CLI with account profiles was detected.")
+        })
+        .when(signing_in, |view| {
+            view.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child("Complete sign-in in your browser"))
+                    .child(control("cancel-sign-in").child("Cancel sign-in").on_click(
+                        cx.listener(|this, _, _, _| {
+                            if let Some(login) = &this.settings.login {
+                                login.turn.stop();
+                            }
+                        }),
+                    )),
+            )
+        })
+        .children(providers.iter().map(|entry| {
+            let provider = entry.provider;
+            let id = provider.id();
+            let active = self
                 .settings
                 .account(&self.project, id)
                 .unwrap_or_else(|| "default".into());
@@ -205,42 +498,220 @@ impl Workspace {
                 .child(
                     div()
                         .p_3()
+                        .flex()
+                        .items_center()
                         .border_b_1()
                         .border_color(rgb(0x303030))
-                        .child(provider_name(id)),
+                        .child(div().flex_1().child(provider_name(id)))
+                        .when(!signing_in, |row| {
+                            row.child(
+                                control(format!("add-account-{id}"))
+                                    .child("Add account")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.edit_account(provider, None, window, cx)
+                                    })),
+                            )
+                        }),
                 )
-                .children(provider.profiles.iter().map(|account| {
-                    let account_id = account.clone();
-                    let label = if account == "default" {
-                        "Default CLI profile".to_owned()
-                    } else {
-                        account.clone()
-                    };
-                    let active = selected == *account;
+                .children(entry.profiles.iter().map(|account| {
+                    let select = account.clone();
+                    let rename = account.clone();
+                    let connect = account.clone();
+                    let remove = account.clone();
+                    let label = self.settings.preferences.label(id, account);
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .px_3()
                         .py_1()
                         .gap_2()
-                        .child(div().flex_1().min_w_0().truncate().child(label))
-                        .when(active, |row| {
-                            row.child(div().py_2().text_color(rgb(0x99afc8)).child("Selected"))
-                        })
-                        .when(!active, |row| {
+                        .border_b_1()
+                        .border_color(rgb(0x303030))
+                        .child(div().min_w(px(110.)).flex_1().truncate().child(label))
+                        .when(&active == account, |row| {
                             row.child(
-                                control(format!("account-{id}-{account}"))
-                                    .child("Use for new sessions")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.settings
-                                            .accounts
-                                            .insert((this.project.clone(), id), account_id.clone());
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .px_1()
+                                    .text_sm()
+                                    .text_color(rgb(0x99afc8))
+                                    .child("Selected"),
                             )
                         })
+                        .when(!signing_in, |row| {
+                            row.when(&active != account, |row| {
+                                row.child(
+                                    control(format!("select-profile-{id}-{account}"))
+                                        .p_1()
+                                        .child("Use for new sessions")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_account(provider, &select, cx)
+                                        })),
+                                )
+                            })
+                            .child(
+                                control(format!("rename-profile-{id}-{account}"))
+                                    .p_1()
+                                    .child("Rename")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.edit_account(
+                                            provider,
+                                            Some(rename.clone()),
+                                            window,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                            .child(
+                                control(format!("reconnect-profile-{id}-{account}"))
+                                    .p_1()
+                                    .child("Sign in")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.sign_in(provider, connect.clone(), None, cx)
+                                    })),
+                            )
+                            .when(account != "default", |row| {
+                                row.child(
+                                    control(format!("remove-profile-{id}-{account}"))
+                                        .p_1()
+                                        .child("Remove")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.confirm_remove_account(
+                                                provider,
+                                                remove.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        })),
+                                )
+                            })
+                        })
                 }))
+                .when_some(
+                    self.settings
+                        .account_editor
+                        .as_ref()
+                        .filter(|editor| editor.provider == provider && !signing_in),
+                    |panel, editor| {
+                        panel.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .p_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .bg(rgb(0x242424))
+                                        .rounded_md()
+                                        .p_2()
+                                        .child(editor.name.clone()),
+                                )
+                                .child(
+                                    control(format!("save-profile-{id}"))
+                                        .child(if editor.id.is_some() {
+                                            "Save"
+                                        } else {
+                                            "Sign in"
+                                        })
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.submit_account(cx)),
+                                        ),
+                                )
+                                .child(
+                                    control(format!("cancel-profile-{id}"))
+                                        .child("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings.account_editor = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    },
+                )
         }))
+    }
+
+    pub(super) fn toggle_account_menu(&mut self, provider: Provider, cx: &mut Context<Self>) {
+        self.settings.account_menu =
+            (self.settings.account_menu != Some(provider)).then_some(provider);
+        if self.settings.profiles.is_none() {
+            self.load_accounts(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn account_menu(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let provider = self.settings.account_menu?;
+        let id = provider.id();
+        let active = self
+            .settings
+            .account(&self.project, id)
+            .unwrap_or_else(|| "default".into());
+        let profiles = self
+            .settings
+            .profiles
+            .iter()
+            .flatten()
+            .find(|entry| entry.provider == provider);
+        Some(
+            div()
+                .border_t_1()
+                .border_color(rgb(0x333333))
+                .bg(rgb(0x212121))
+                .p_2()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(div().flex_1().px_2().child(format!(
+                            "Switch {} account for new sessions",
+                            provider_name(id)
+                        )))
+                        .child(
+                            control("manage-provider-accounts")
+                                .p_1()
+                                .child("Manage accounts…")
+                                .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                        )
+                        .child(control("close-account-menu").p_1().child("×").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.account_menu = None;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .when_some(profiles, |row, entry| {
+                    row.child(
+                        div()
+                            .id("account-menu-profiles")
+                            .max_h(px(170.))
+                            .overflow_y_scroll()
+                            .children(entry.profiles.iter().map(|account| {
+                                let select = account.clone();
+                                let label = self.settings.preferences.label(id, account);
+                                control(format!("menu-{id}-{account}"))
+                                    .w_full()
+                                    .p_1()
+                                    .when(&active == account, |button| button.bg(rgb(0x323232)))
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_account(provider, &select, cx)
+                                    }))
+                            })),
+                    )
+                }),
+        )
+    }
+
+    pub(super) fn account_label(&self, provider: &str, id: Option<&str>) -> String {
+        self.settings
+            .preferences
+            .label(provider, id.unwrap_or("default"))
     }
 
     fn archived_view(&self, cx: &mut Context<Self>) -> Div {
