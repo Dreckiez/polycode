@@ -1,11 +1,14 @@
+mod antigravity;
 mod backend;
 mod changes;
+mod claude;
 mod codex;
 mod conversation;
 mod files;
 mod input;
 mod navigation;
 mod panes;
+mod provider;
 mod rich_text;
 mod settings;
 mod syntax;
@@ -76,6 +79,7 @@ struct Workspace {
     session: Option<Rc<SessionRecord>>,
     requested_session: Option<String>,
     composer: Entity<Input>,
+    composer_options: Option<conversation::ComposerOptions>,
     session_cache: HashMap<String, Rc<SessionRecord>>,
     transcript_lists: HashMap<String, ListState>,
     loading_sessions: HashSet<String>,
@@ -120,6 +124,7 @@ impl Workspace {
             session: None,
             requested_session: None,
             composer: cx.new(|cx| Input::new(String::new(), cx)),
+            composer_options: None,
             session_cache: HashMap::new(),
             transcript_lists: HashMap::new(),
             loading_sessions: HashSet::new(),
@@ -167,6 +172,7 @@ impl Workspace {
             },
             cx,
         );
+        this.load_accounts(cx);
         updates::check(cx);
         this
     }

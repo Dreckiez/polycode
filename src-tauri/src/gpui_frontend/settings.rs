@@ -3,18 +3,16 @@ use std::{collections::HashMap, path::Path};
 use gpui::{div, prelude::*, px, rgb, Context, Div};
 use tauri::Manager;
 
-use super::{control, navigation::provider_name, Workspace};
-use crate::{
-    harness,
-    session_store::{self, SessionSummary},
-};
+use super::{control, navigation::provider_name, provider::Provider, Workspace};
+use crate::session_store::{self, SessionSummary};
 
 #[derive(Default)]
 pub(super) struct Settings {
     section: Section,
-    profiles: Option<Vec<Provider>>,
+    profiles: Option<Vec<ProviderEntry>>,
     accounts: HashMap<(String, &'static str), String>,
     archived: Vec<SessionSummary>,
+    preferred_provider: Option<Provider>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -24,12 +22,29 @@ enum Section {
     Archived,
 }
 
-struct Provider {
-    id: &'static str,
+struct ProviderEntry {
+    provider: Provider,
     profiles: Vec<String>,
 }
 
 impl Settings {
+    pub(super) fn preferred_provider(&self) -> Provider {
+        self.preferred_provider
+            .or_else(|| {
+                self.available()
+                    .find(|provider| *provider == Provider::Codex)
+            })
+            .or_else(|| self.available().next())
+            .unwrap_or(Provider::Codex)
+    }
+
+    pub(super) fn set_preferred_provider(&mut self, provider: Provider) {
+        self.preferred_provider = Some(provider);
+    }
+    pub(super) fn available(&self) -> impl Iterator<Item = Provider> + '_ {
+        self.profiles.iter().flatten().map(|entry| entry.provider)
+    }
+
     pub(super) fn account(&self, project: &str, provider: &'static str) -> Option<String> {
         self.accounts.get(&(project.to_owned(), provider)).cloned()
     }
@@ -44,7 +59,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn load_accounts(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn load_accounts(&mut self, cx: &mut Context<Self>) {
         self.request(
             |app| {
                 let root = app
@@ -52,18 +67,13 @@ impl Workspace {
                     .app_data_dir()
                     .map_err(|error| error.to_string())?
                     .join("provider-accounts");
-                let installed = [
-                    ("claude", harness::harness_resolve_claude()),
-                    ("codex", harness::harness_resolve_codex()),
-                    ("antigravity", harness::harness_resolve_antigravity()),
-                ];
-                Ok(installed
+                Ok(Provider::ALL
                     .into_iter()
-                    .filter(|(_, binary)| binary.is_ok())
-                    .map(|(id, _)| {
-                        let mut profiles = account_ids(&root.join(id));
+                    .filter(|provider| provider.resolve().is_ok())
+                    .map(|provider| {
+                        let mut profiles = account_ids(&root.join(provider.id()));
                         profiles.insert(0, "default".to_owned());
-                        Provider { id, profiles }
+                        ProviderEntry { provider, profiles }
                     })
                     .collect())
             },
@@ -183,7 +193,7 @@ impl Workspace {
             view = view.child("No CLI with account profiles was detected.");
         }
         view.children(providers.iter().map(|provider| {
-            let id = provider.id;
+            let id = provider.provider.id();
             let selected = self
                 .settings
                 .account(&self.project, id)
@@ -214,23 +224,20 @@ impl Workspace {
                         .py_1()
                         .gap_2()
                         .child(div().flex_1().min_w_0().truncate().child(label))
-                        .when(id == "codex", |row| {
-                            row.when(active, |row| {
-                                row.child(div().py_2().text_color(rgb(0x99afc8)).child("Selected"))
-                            })
-                            .when(!active, |row| {
-                                row.child(
-                                    control(format!("account-{id}-{account}"))
-                                        .child("Use for new sessions")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.settings.accounts.insert(
-                                                (this.project.clone(), id),
-                                                account_id.clone(),
-                                            );
-                                            cx.notify();
-                                        })),
-                                )
-                            })
+                        .when(active, |row| {
+                            row.child(div().py_2().text_color(rgb(0x99afc8)).child("Selected"))
+                        })
+                        .when(!active, |row| {
+                            row.child(
+                                control(format!("account-{id}-{account}"))
+                                    .child("Use for new sessions")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings
+                                            .accounts
+                                            .insert((this.project.clone(), id), account_id.clone());
+                                        cx.notify();
+                                    })),
+                            )
                         })
                 }))
         }))

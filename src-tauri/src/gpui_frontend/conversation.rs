@@ -1,14 +1,20 @@
-use gpui::{div, prelude::*, px, rgb, Context, Div};
+use gpui::{div, prelude::*, px, rgb, Context, Div, Entity};
 use serde_json::{json, Value};
 use std::rc::Rc;
 use tauri::Manager;
 
-use super::{codex, control, Workspace};
+use super::{
+    control,
+    input::Input,
+    navigation::provider_name,
+    provider::{self, Provider},
+    Workspace,
+};
 use crate::session_store::{self, SessionRecord, SessionUpsert};
 
 pub(super) struct ActiveTurn {
     pub(super) session: SessionUpsert,
-    pub(super) process: codex::Turn,
+    pub(super) process: provider::Turn,
     output: Vec<LiveItem>,
     approvals: Vec<(Value, String)>,
 }
@@ -19,6 +25,12 @@ struct LiveItem {
     role: &'static str,
     text: String,
     tool: Option<Value>,
+}
+
+pub(super) enum ComposerOptions {
+    Providers(String),
+    Access(String),
+    Model(String, Entity<Input>),
 }
 
 impl ActiveTurn {
@@ -50,10 +62,10 @@ impl ActiveTurn {
             .expect("the transcript item was just inserted")
     }
 
-    fn receive(&mut self, event: codex::Event) {
+    fn receive(&mut self, event: provider::Event) {
         match event {
-            codex::Event::Thread(id) => self.session.provider_session_id = Some(id),
-            codex::Event::Text {
+            provider::Event::Thread(id) => self.session.provider_session_id = Some(id),
+            provider::Event::Text {
                 item,
                 role,
                 text,
@@ -69,7 +81,7 @@ impl ActiveTurn {
                     block.text = text;
                 }
             }
-            codex::Event::Tool { item, mut fields } => {
+            provider::Event::Tool { item, mut fields } => {
                 let block = self.item(item, "tool");
                 if let Some(detail) = fields["detail"].as_str() {
                     block.text = detail.to_owned();
@@ -79,14 +91,14 @@ impl ActiveTurn {
                 }
                 block.tool = Some(fields);
             }
-            codex::Event::ToolOutput { item, text } => {
+            provider::Event::ToolOutput { item, text } => {
                 let block = self.item(item, "tool");
                 let remaining = 8192usize.saturating_sub(block.text.len());
                 block
                     .text
                     .push_str(&text[..text.floor_char_boundary(remaining)]);
             }
-            codex::Event::Context { used, window } => {
+            provider::Event::Context { used, window } => {
                 if used.is_some() {
                     self.session.context_used = used;
                 }
@@ -94,7 +106,7 @@ impl ActiveTurn {
                     self.session.context_window = window;
                 }
             }
-            codex::Event::Approval {
+            provider::Event::Approval {
                 id,
                 description,
                 permissions,
@@ -105,6 +117,9 @@ impl ActiveTurn {
                     description
                 };
                 self.approvals.push((id, description));
+            }
+            provider::Event::ApprovalClosed(id) => {
+                self.approvals.retain(|(request, _)| *request != id)
             }
         }
     }
@@ -138,18 +153,19 @@ impl Workspace {
 
     pub(super) fn create_session(&mut self) -> String {
         let id = uuid::Uuid::new_v4().to_string();
+        let provider = self.settings.preferred_provider().id();
         let session = SessionRecord {
             id: id.clone(),
             cwd: self.project.clone(),
-            title: "New Codex session".into(),
-            harness: "codex".into(),
+            title: format!("New {} session", provider_name(provider)),
+            harness: provider.into(),
             model: String::new(),
             model_settings: json!({}),
             runtime_mode: "supervised".into(),
             provider_session_id: None,
             provider_account_id: self
                 .settings
-                .account(&self.project, "codex")
+                .account(&self.project, provider)
                 .filter(|account| account != "default"),
             blocks: json!([]),
             context_used: None,
@@ -172,9 +188,9 @@ impl Workspace {
         if self.turns.contains_key(id) || self.saving_sessions.contains(id) {
             return;
         }
-        if !can_send(session) {
+        let Some(provider) = Provider::parse(&session.harness) else {
             return;
-        }
+        };
         let Some(composer) = self.drafts.get(id).cloned() else {
             return;
         };
@@ -194,8 +210,10 @@ impl Workspace {
         }
         append_block(&mut update, "user", prompt.clone());
         self.error = None;
+        self.composer_options = None;
         composer.update(cx, |input, cx| input.clear(cx));
-        let (process, events) = codex::start(self.backend.clone(), update.clone(), prompt);
+        let (process, events) =
+            provider::start(self.backend.clone(), provider, update.clone(), prompt);
         let id = id.to_owned();
         self.turns.insert(
             id.clone(),
@@ -360,13 +378,15 @@ impl Workspace {
         if self.saving_sessions.contains(&session.id) {
             return div().text_sm().child("Saving conversation…");
         }
-        if !can_send(session) {
-            return div().text_sm().text_color(rgb(0xaaaaaa)).child("This session is available to read. Use New Codex session to send a message in Supervised mode.");
+        if Provider::parse(&session.harness).is_none() {
+            return div()
+                .text_sm()
+                .text_color(rgb(0xaaaaaa))
+                .child(format!("{} history", provider_name(&session.harness)));
         }
         div()
             .flex()
-            .items_center()
-            .gap_2()
+            .flex_col()
             .bg(rgb(0x212121))
             .rounded_md()
             .p_2()
@@ -380,11 +400,181 @@ impl Workspace {
                     .p_2()
                     .children(self.drafts.get(&session.id).cloned()),
             )
-            .child(
+            .child(self.composer_toolbar(session, cx).child(
                 control("send-message").child("Send").on_click(
                     cx.listener(move |this, _, _, cx| this.send_message(&session_id, cx)),
                 ),
+            ))
+            .child(self.composer_options_view(session, cx))
+    }
+
+    fn composer_toolbar(&self, session: &SessionRecord, cx: &mut Context<Self>) -> Div {
+        let provider_id = session.id.clone();
+        let access_id = session.id.clone();
+        let model_id = session.id.clone();
+        let model = session.model.clone();
+        let label = provider_name(&session.harness).to_owned();
+        let writable_provider = session.provider_session_id.is_none()
+            && session.blocks.as_array().is_some_and(Vec::is_empty);
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_size(px(12.))
+            .when(writable_provider, |row| {
+                row.child(
+                    control("composer-provider")
+                        .p_1()
+                        .child(label.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.composer_options =
+                                Some(ComposerOptions::Providers(provider_id.clone()));
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(!writable_provider, |row| {
+                row.child(div().text_color(rgb(0xa8a8a8)).child(label))
+            })
+            .child(
+                control("composer-model")
+                    .p_1()
+                    .truncate()
+                    .max_w(px(140.))
+                    .child(if session.model.is_empty() {
+                        "Default model".into()
+                    } else {
+                        session.model.clone()
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let input = cx.new(|cx| Input::new(model.clone(), cx));
+                        input.read(cx).focus_handle().focus(window, cx);
+                        this.composer_options =
+                            Some(ComposerOptions::Model(model_id.clone(), input));
+                        cx.notify();
+                    })),
             )
+            .when(session.harness != "antigravity", |row| {
+                row.child(
+                    control("composer-access")
+                        .p_1()
+                        .truncate()
+                        .child(access_label(&session.runtime_mode))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.composer_options =
+                                Some(ComposerOptions::Access(access_id.clone()));
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(div().flex_1())
+    }
+
+    fn composer_options_view(&self, session: &SessionRecord, cx: &mut Context<Self>) -> Div {
+        let id = session.id.clone();
+        let body = match &self.composer_options {
+            Some(ComposerOptions::Providers(owner)) if owner == &id => div()
+                .flex()
+                .flex_wrap()
+                .children(self.settings.available().map(|provider| {
+                    let session = id.clone();
+                    control(format!("select-provider-{}", provider.id()))
+                        .child(provider_name(provider.id()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.change_provider(&session, provider, cx)
+                        }))
+                })),
+            Some(ComposerOptions::Access(owner)) if owner == &id => div()
+                .flex()
+                .flex_wrap()
+                .children(ACCESS.iter().map(|(mode, label)| {
+                    let mode = *mode;
+                    let session = id.clone();
+                    control(format!("select-mode-{mode}"))
+                        .child(*label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_session_options(&session, cx, |record| {
+                                record.runtime_mode = mode.into()
+                            });
+                        }))
+                })),
+            Some(ComposerOptions::Model(owner, input)) if owner == &id => {
+                let model = input.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().p_1().child(input.clone()))
+                    .child(
+                        control("save-model")
+                            .child("Use model")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let name = model
+                                    .read(cx)
+                                    .text()
+                                    .split_whitespace()
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                this.update_session_options(&id, cx, |record| record.model = name);
+                            })),
+                    )
+            }
+            _ => return div(),
+        };
+        div()
+            .border_t_1()
+            .border_color(rgb(0x383838))
+            .flex()
+            .items_center()
+            .child(div().flex_1().min_w_0().child(body))
+            .child(
+                control("close-composer-menu")
+                    .p_1()
+                    .child("×")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.composer_options = None;
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn change_provider(&mut self, id: &str, provider: Provider, cx: &mut Context<Self>) {
+        let account = self
+            .settings
+            .account(&self.project, provider.id())
+            .filter(|account| account != "default");
+        self.settings.set_preferred_provider(provider);
+        let title = format!("New {} session", provider_name(provider.id()));
+        self.update_session_options(id, cx, |record| {
+            if record.provider_session_id.is_none()
+                && record.blocks.as_array().is_some_and(Vec::is_empty)
+            {
+                record.harness = provider.id().into();
+                record.title = title;
+                record.model.clear();
+                record.model_settings = json!({});
+                record.provider_account_id = account;
+            }
+        });
+    }
+
+    fn update_session_options(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&mut SessionRecord),
+    ) {
+        if self.turns.contains_key(id) || self.saving_sessions.contains(id) {
+            return;
+        }
+        if let Some(record) = self.session_cache.get_mut(id) {
+            apply(Rc::make_mut(record));
+            self.nav.set_title(id, &record.title);
+            if self.requested_session.as_deref() == Some(id) {
+                self.session = Some(record.clone());
+            }
+            self.composer_options = None;
+            cx.notify();
+        }
     }
 
     fn decide(&mut self, session: &str, id: Value, allow: bool, cx: &mut Context<Self>) {
@@ -396,8 +586,18 @@ impl Workspace {
     }
 }
 
-fn can_send(session: &SessionRecord) -> bool {
-    session.harness == "codex" && session.runtime_mode == "supervised"
+const ACCESS: [(&str, &str); 4] = [
+    ("supervised", "Supervised"),
+    ("auto-accept-edits", "Auto-accept edits"),
+    ("auto", "Auto"),
+    ("full-access", "Full access"),
+];
+
+fn access_label(mode: &str) -> &'static str {
+    ACCESS
+        .iter()
+        .find_map(|(id, label)| (*id == mode).then_some(*label))
+        .unwrap_or("Access mode")
 }
 
 fn append_block(session: &mut SessionUpsert, role: &str, text: String) {

@@ -1,142 +1,39 @@
-use async_channel::{Receiver, Sender};
-use serde::Deserialize;
+use async_channel::Sender;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Listener, Manager};
 
-use crate::{harness, session_store::SessionUpsert};
+use super::provider::{Child, Event, Message};
+use crate::session_store::SessionUpsert;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Output {
-    session_id: String,
-    line: String,
-}
-
-pub(super) enum Event {
-    Thread(String),
-    Text {
-        item: String,
-        role: &'static str,
-        text: String,
-        append: bool,
-    },
-    Tool {
-        item: String,
-        fields: Value,
-    },
-    ToolOutput {
-        item: String,
-        text: String,
-    },
-    Context {
-        used: Option<i64>,
-        window: Option<i64>,
-    },
-    Approval {
-        id: Value,
-        description: String,
-        permissions: Option<Value>,
-    },
-}
-
-enum Message {
-    Data(Value),
-    Ended,
-    Decide { id: Value, allow: bool },
-    Stop,
-}
-
-pub(super) struct Turn {
-    commands: Sender<Message>,
-}
-
-impl Turn {
-    pub(super) fn decide(&self, id: Value, allow: bool) {
-        let _ = self.commands.try_send(Message::Decide { id, allow });
-    }
-
-    pub(super) fn stop(&self) {
-        let _ = self.commands.try_send(Message::Stop);
-    }
-}
-
-impl Drop for Turn {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-pub(super) fn start(
-    app: AppHandle,
+pub(super) async fn run(
+    mut child: Child,
     session: SessionUpsert,
     prompt: String,
-) -> (Turn, Receiver<Result<Event, String>>) {
-    let (commands, inbox) = async_channel::unbounded();
-    let (events, delivered) = async_channel::unbounded();
-    let child = uuid::Uuid::new_v4().to_string();
-    let stdout = app.listen("harness-stdout", {
-        let child = child.clone();
-        let commands = commands.clone();
-        move |event| {
-            let Ok(output) = serde_json::from_str::<Output>(event.payload()) else {
-                return;
-            };
-            if output.session_id == child {
-                if let Ok(message) = serde_json::from_str(&output.line) {
-                    let _ = commands.try_send(Message::Data(message));
-                }
-            }
-        }
-    });
-    let exit = app.listen("harness-exit", {
-        let child = child.clone();
-        let commands = commands.clone();
-        move |event| {
-            if serde_json::from_str::<Value>(event.payload())
-                .is_ok_and(|payload| payload["sessionId"].as_str() == Some(&child))
-            {
-                let _ = commands.try_send(Message::Ended);
-            }
-        }
-    });
-    tauri::async_runtime::spawn(async move {
-        let result = run(&app, &child, session, prompt, inbox, &events).await;
-        app.unlisten(stdout);
-        app.unlisten(exit);
-        let _ = harness::harness_kill(app.state(), child);
-        if let Err(error) = result {
-            let _ = events.try_send(Err(error));
-        }
-    });
-    (Turn { commands }, delivered)
-}
-
-async fn run(
-    app: &AppHandle,
-    child: &str,
-    session: SessionUpsert,
-    prompt: String,
-    inbox: Receiver<Message>,
     events: &Sender<Result<Event, String>>,
 ) -> Result<(), String> {
-    let path = harness::harness_resolve_codex()?.path;
     let cwd = session.worktree_cwd.as_ref().unwrap_or(&session.cwd);
-    let account = serde_json::from_value(json!({
-        "provider": "codex",
-        "id": session.provider_account_id.as_deref().unwrap_or("default")
-    }))
-    .map_err(|error| error.to_string())?;
-    harness::harness_spawn(
-        app.clone(),
-        app.state(),
-        child.to_owned(),
-        path,
+    child.spawn(
         vec!["app-server".into()],
         cwd.clone(),
-        Some(account),
+        session.provider_account_id.as_deref(),
     )?;
-    let write =
-        |value: Value| harness::harness_write(app.state(), child.to_owned(), value.to_string());
+    let write = |value| child.write(value);
+    let (approval, sandbox, reviewer, sandbox_type) = match session.runtime_mode.as_str() {
+        "supervised" => ("untrusted", "read-only", "user", "readOnly"),
+        "auto-accept-edits" => ("on-request", "workspace-write", "user", "workspaceWrite"),
+        "auto" => (
+            "on-request",
+            "workspace-write",
+            "auto_review",
+            "workspaceWrite",
+        ),
+        "full-access" => (
+            "on-request",
+            "danger-full-access",
+            "user",
+            "dangerFullAccess",
+        ),
+        _ => return Err("Unsupported Codex access mode".into()),
+    };
     write(json!({"id":1,"method":"initialize","params":{
         "clientInfo":{"name":"polycode","title":"PolyCode","version":env!("CARGO_PKG_VERSION")},
         "capabilities":{"experimentalApi":true}
@@ -151,10 +48,10 @@ async fn run(
         .filter(|tier| *tier != "default");
     let mut approvals = Vec::<(Value, Option<Value>)>::new();
     let mut started = false;
-    while let Ok(message) = inbox.recv().await {
+    while let Ok(message) = child.read().await {
         let message = match message {
             Message::Stop => return Ok(()),
-            Message::Ended => {
+            Message::Ended(_) => {
                 return Err("Codex closed the session before finishing the turn".into())
             }
             Message::Decide { id, allow } => {
@@ -171,7 +68,11 @@ async fn run(
                 }
                 continue;
             }
-            Message::Data(message) => message,
+            Message::Stdout(line) => match serde_json::from_str::<Value>(&line) {
+                Ok(message) => message,
+                Err(_) => continue,
+            },
+            Message::Stderr(_) => continue,
         };
         if let Some(method) = message["method"].as_str() {
             let params = &message["params"];
@@ -195,6 +96,20 @@ async fn run(
                                     .cloned()
                                     .unwrap_or_else(|| json!({}))
                             });
+                        let mode = session.runtime_mode.as_str();
+                        let automatically_allowed = mode == "full-access"
+                            || (mode == "auto-accept-edits"
+                                && method == "item/fileChange/requestApproval")
+                            || (permissions.is_some() && mode != "supervised");
+                        if automatically_allowed {
+                            let result = if let Some(permissions) = permissions {
+                                json!({"scope":if mode == "full-access" {"session"} else {"turn"},"permissions":permissions})
+                            } else {
+                                json!({"decision":"accept"})
+                            };
+                            write(json!({"id":id,"result":result}))?;
+                            continue;
+                        }
                         let description = match method {
                             "item/commandExecution/requestApproval" => {
                                 params["command"].as_str().unwrap_or("Run a shell command")
@@ -247,7 +162,7 @@ async fn run(
         match message["id"].as_u64() {
             Some(1) => {
                 write(json!({"method":"initialized"}))?;
-                let mut params = json!({"cwd":cwd,"approvalPolicy":"untrusted","sandbox":"read-only","approvalsReviewer":"user"});
+                let mut params = json!({"cwd":cwd,"approvalPolicy":approval,"sandbox":sandbox,"approvalsReviewer":reviewer});
                 if let Some(model) = model {
                     params["model"] = json!(model);
                 }
@@ -269,7 +184,7 @@ async fn run(
                 let _ = events.try_send(Ok(Event::Thread(thread.to_owned())));
                 let mut params = json!({
                     "threadId":thread,"input":[{"type":"text","text":prompt}],
-                    "approvalPolicy":"untrusted","approvalsReviewer":"user","sandboxPolicy":{"type":"readOnly"}
+                    "approvalPolicy":approval,"approvalsReviewer":reviewer,"sandboxPolicy":{"type":sandbox_type}
                 });
                 if let Some(model) = model {
                     params["model"] = json!(model);
