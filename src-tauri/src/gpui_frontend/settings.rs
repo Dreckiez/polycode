@@ -47,6 +47,7 @@ pub(super) struct Settings {
     skills_project: Option<String>,
     skills_busy: bool,
     default_model_picker: Option<(ModelKey, Entity<Input>)>,
+    shortcut_filter: Option<Entity<Input>>,
 }
 
 struct AccountEditor {
@@ -148,6 +149,7 @@ impl Workspace {
             Section::Skills => self.load_skills(cx),
             Section::Accounts => self.load_accounts(cx),
             Section::Archived => self.load_archived(cx),
+            Section::Keybindings => self.ensure_shortcut_filter(cx),
             _ => {}
         }
         cx.notify();
@@ -508,6 +510,7 @@ impl Workspace {
                                     Section::Archived => this.load_archived(cx),
                                     Section::Skills => this.load_skills(cx),
                                     Section::Accounts => this.load_accounts(cx),
+                                    Section::Keybindings => this.ensure_shortcut_filter(cx),
                                     _ => {}
                                 }
                                 cx.notify();

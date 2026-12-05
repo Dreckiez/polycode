@@ -275,7 +275,15 @@ impl Workspace {
             )
     }
 
-    pub(super) fn keybindings_view(&self, _: &mut Context<Self>) -> Div {
+    pub(super) fn ensure_shortcut_filter(&mut self, cx: &mut Context<Self>) {
+        if self.settings.shortcut_filter.is_none() {
+            let input = cx.new(|cx| Input::new(String::new(), cx));
+            cx.observe(&input, |_, _, cx| cx.notify()).detach();
+            self.settings.shortcut_filter = Some(input);
+        }
+    }
+
+    pub(super) fn keybindings_view(&self, cx: &mut Context<Self>) -> Div {
         const BINDINGS: [(&str, &str); 24] = [
             ("New session", "Ctrl+T"),
             ("Close focused tab", "Ctrl+W"),
@@ -302,12 +310,66 @@ impl Workspace {
             ("Close search or settings", "Esc"),
             ("Copy selected text", "Ctrl+C"),
         ];
+        let query = self
+            .settings
+            .shortcut_filter
+            .as_ref()
+            .map(|filter| filter.read(cx).text().trim().to_lowercase())
+            .unwrap_or_default();
+        let mut matches = BINDINGS
+            .into_iter()
+            .filter(|(label, keys)| {
+                query.is_empty()
+                    || label.to_lowercase().contains(&query)
+                    || keys.to_lowercase().contains(&query)
+            })
+            .peekable();
+        let no_matches = matches.peek().is_none();
         div()
             .flex()
             .flex_col()
             .gap_2()
             .child(div().text_lg().child("Keybindings"))
-            .children(BINDINGS.into_iter().map(|(label, key)| {
+            .when_some(self.settings.shortcut_filter.clone(), |page, filter| {
+                page.child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .items_center()
+                        .px_3()
+                        .py_1()
+                        .child(div().text_sm().child("Filter shortcuts"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .p_1()
+                                .rounded_md()
+                                .bg(rgb(0x232323))
+                                .child(filter.clone()),
+                        )
+                        .when(!query.is_empty(), |row| {
+                            row.child(
+                                control("clear-shortcut-filter")
+                                    .p_1()
+                                    .child("Clear")
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        filter.update(cx, |filter, cx| filter.clear(cx))
+                                    })),
+                            )
+                        }),
+                )
+            })
+            .when(no_matches, |page| {
+                page.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .text_color(rgb(0xa1a1a1))
+                        .child("No matching bindings"),
+                )
+            })
+            .children(matches.map(|(label, key)| {
                 div()
                     .flex()
                     .items_center()
