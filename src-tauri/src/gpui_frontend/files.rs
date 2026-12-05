@@ -2,8 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::theme::rgb;
 use gpui::{
-    div, img, point, prelude::*, px, rgb, size, Bounds, Context, Div, Entity, ImgResourceLoader,
+    div, img, point, prelude::*, px, size, Bounds, Context, Div, Entity, ImgResourceLoader,
     MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, PromptLevel, RenderImage,
     ScrollWheelEvent, Size, Window,
 };
@@ -280,7 +281,7 @@ impl Workspace {
                         div()
                             .flex_1()
                             .truncate()
-                            .text_size(px(11.))
+                            .text_size(super::theme::font_px(11.))
                             .text_color(rgb(0x9b9b9b))
                             .child(project_name(&self.project)),
                     )
@@ -351,7 +352,7 @@ impl Workspace {
                     .pl(px((depth * 13 + 11) as f32))
                     .pr_2()
                     .py_1()
-                    .text_size(px(12.))
+                    .text_size(super::theme::font_px(12.))
                     .when(
                         self.files.visible && self.files.active.as_ref() == Some(&path),
                         |row| row.bg(rgb(0x282828)),
@@ -673,7 +674,7 @@ impl Workspace {
                                     .py_1()
                                     .truncate()
                                     .max_w(px(190.))
-                                    .text_size(px(12.))
+                                    .text_size(super::theme::font_px(12.))
                                     .child(name)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_file(select.clone(), cx)
@@ -701,7 +702,7 @@ impl Workspace {
                         div()
                             .flex_1()
                             .truncate()
-                            .text_size(px(11.))
+                            .text_size(super::theme::font_px(11.))
                             .text_color(rgb(0x999999))
                             .child(path.clone()),
                     )

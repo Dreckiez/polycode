@@ -1,6 +1,7 @@
+use super::theme::rgb;
 use gpui::{
-    div, prelude::*, px, rgb, Context, CursorStyle, Div, Entity, MouseButton, MouseMoveEvent,
-    Pixels, Window,
+    div, prelude::*, px, Context, CursorStyle, Div, Entity, MouseButton, MouseMoveEvent, Pixels,
+    Window,
 };
 use serde::{Deserialize, Serialize};
 

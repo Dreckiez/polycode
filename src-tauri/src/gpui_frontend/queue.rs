@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
-use gpui::{div, prelude::*, px, rgb, Context, Div};
+use super::theme::rgb;
+use gpui::{div, prelude::*, px, Context, Div};
 use serde::{Deserialize, Serialize};
 
 use super::{attachments::Prompt, control, Workspace};

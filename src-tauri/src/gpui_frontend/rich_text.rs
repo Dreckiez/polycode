@@ -6,8 +6,9 @@ use std::{
     rc::Rc,
 };
 
+use super::theme::rgb;
 use gpui::{
-    div, img, prelude::*, px, rgb, ClipboardItem, Div, FontStyle, FontWeight, HighlightStyle,
+    div, img, prelude::*, px, ClipboardItem, Div, FontStyle, FontWeight, HighlightStyle,
     InteractiveText, StrikethroughStyle, StyledText, WeakEntity,
 };
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
@@ -27,6 +28,10 @@ struct Memo {
 }
 
 impl Cache {
+    pub(super) fn clear(&self) {
+        *self.0.borrow_mut() = Memo::default();
+    }
+
     fn markdown(&self, key: &str, text: &str) -> Rc<Vec<Block>> {
         let mut cache = self.0.borrow_mut();
         if let Some((previous, rendered)) = cache.items.get(key) {
@@ -307,8 +312,9 @@ pub(super) fn markdown(cache: &Cache, key: &str, text: &str, app: &AppHandle) ->
                             .text_color(rgb(0xb8b8b8))
                     })
                     .when(*heading != 0, |view| {
-                        view.text_size(px(if *heading <= 2 { 19. } else { 15. }))
+                        view.text_size(super::theme::font_px(if *heading <= 2 { 19. } else { 15. }))
                             .font_weight(FontWeight::BOLD)
+                            .text_color(super::theme::syntax("heading", 0xf9a8c9))
                     })
                     .child(line(text, id, app)),
                 Block::Rule => div().h(px(1.)).bg(rgb(0x343434)).my_1(),
@@ -369,7 +375,7 @@ pub(super) fn markdown(cache: &Cache, key: &str, text: &str, app: &AppHandle) ->
                                 .pb_2()
                                 .whitespace_nowrap()
                                 .font_family("Consolas")
-                                .text_size(px(13.))
+                                .text_size(super::theme::font_px(13.))
                                 .child(text.trim_end_matches('\n').to_owned()),
                         )
                 }
@@ -460,28 +466,31 @@ pub(super) fn stored_message(
                         }),
                 )
                 .when_some(preview["lines"].as_array(), |view, lines| {
-                    view.child(div().font_family("Consolas").text_size(px(12.)).children(
-                        lines.iter().take(12).filter_map(|line| {
-                            let text = line["text"].as_str()?;
-                            let color = match line["kind"].as_str() {
-                                Some("add") => 0x9cd3a0,
-                                Some("del") => 0xe39e9a,
-                                _ => 0xb6b6b6,
-                            };
-                            Some(
-                                div()
-                                    .truncate()
-                                    .text_color(rgb(color))
-                                    .child(text.to_owned()),
-                            )
-                        }),
-                    ))
+                    view.child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(super::theme::font_px(12.))
+                            .children(lines.iter().take(12).filter_map(|line| {
+                                let text = line["text"].as_str()?;
+                                let color = match line["kind"].as_str() {
+                                    Some("add") => 0x9cd3a0,
+                                    Some("del") => 0xe39e9a,
+                                    _ => 0xb6b6b6,
+                                };
+                                Some(
+                                    div()
+                                        .truncate()
+                                        .text_color(rgb(color))
+                                        .child(text.to_owned()),
+                                )
+                            })),
+                    )
                 })
                 .when(!detail.is_empty() && !preview["lines"].is_array(), |view| {
                     view.child(
                         div()
                             .font_family("Consolas")
-                            .text_size(px(12.))
+                            .text_size(super::theme::font_px(12.))
                             .text_color(rgb(0xb6b6b6))
                             .children(
                                 detail
@@ -538,7 +547,7 @@ pub(super) fn stored_message(
                             .bg(rgb(0x2b2b2b))
                             .px_2()
                             .py_1()
-                            .text_size(px(12.));
+                            .text_size(super::theme::font_px(12.));
                         Some(match path {
                             Some(path) => chip.child(
                                 control(format!("attachment-{key}-{index}"))
@@ -598,11 +607,11 @@ fn row(role: &str) -> Div {
         .gap_1()
         .rounded_md()
         .when(role == "You", |row| row.bg(rgb(0x222222)))
-        .text_size(px(14.))
+        .text_size(super::theme::font_px(14.))
         .line_height(px(20.))
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(super::theme::font_px(11.))
                 .text_color(rgb(0xa1a1a1))
                 .child(role.to_owned()),
         )

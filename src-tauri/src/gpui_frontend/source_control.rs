@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use gpui::{div, prelude::*, px, rgb, Context, Div, Entity, PromptLevel, Window};
+use super::theme::rgb;
+use gpui::{div, prelude::*, px, Context, Div, Entity, PromptLevel, Window};
 
 use super::{control, input::Input, Workspace};
 use crate::fs::{self, GitBranches, GitChangedFile, GitHistory};

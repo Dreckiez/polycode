@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
-use gpui::{div, prelude::*, px, rgb, Context, Div, Entity};
+use super::theme::rgb;
+use gpui::{div, prelude::*, px, Context, Div, Entity};
 use serde_json::Value;
 
 use super::{control, input::Input, Workspace};

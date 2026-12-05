@@ -3,9 +3,10 @@ use std::{
     time::Duration,
 };
 
+use super::theme::rgb;
 use gpui::{
-    div, prelude::*, px, rgb, ClipboardItem, Context, Div, Entity, ExternalPaths,
-    PathPromptOptions, PromptLevel, Task, Window,
+    div, prelude::*, px, ClipboardItem, Context, Div, Entity, ExternalPaths, PathPromptOptions,
+    PromptLevel, Task, Window,
 };
 use serde::{Deserialize, Serialize};
 use tauri::Manager;

@@ -27,6 +27,7 @@ mod settings;
 mod source_control;
 mod syntax;
 mod terminal;
+mod theme;
 mod updates;
 mod usage;
 
@@ -35,11 +36,12 @@ use std::rc::Rc;
 use std::sync::{atomic::AtomicU64, Arc};
 
 use gpui::{
-    div, list, prelude::*, px, rgb, size, App, Application, Bounds, Context, Div, ElementId,
-    Entity, FocusHandle, FollowMode, ListAlignment, ListState, MouseButton, PathPromptOptions,
-    Role, Stateful, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    div, list, prelude::*, px, size, App, Application, Bounds, Context, Div, ElementId, Entity,
+    FocusHandle, FollowMode, ListAlignment, ListState, MouseButton, PathPromptOptions, Role,
+    Stateful, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use tauri::{AppHandle, Manager};
+use theme::rgb;
 
 use crate::session_store::{self, SessionRecord, SessionSummary};
 use input::Input;
@@ -66,7 +68,11 @@ pub(crate) fn run() -> Result<(), String> {
                 ..Default::default()
             },
             move |window, cx| {
-                let workspace = cx.new(|cx| Workspace::new(host, cx));
+                let workspace = cx.new(|cx| {
+                    cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+                        .detach();
+                    Workspace::new(host, cx)
+                });
                 let focus = workspace.read(cx).focus.clone();
                 focus.focus(window, cx);
                 workspace
@@ -514,10 +520,12 @@ impl Workspace {
         let viewed = self.requested_session.as_deref() == Some(id);
         let mut view = div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .min_h_0()
             .min_w_0()
+            .children(self.settings.appearance().background_layer(false))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -534,7 +542,7 @@ impl Workspace {
                     .flex()
                     .gap_1()
                     .items_center()
-                    .text_size(px(12.))
+                    .text_size(theme::font_px(12.))
                     .text_color(rgb(0xa1a1a1))
                     .when(closable, |header| {
                         header.bg(rgb(if viewed { 0x272727 } else { 0x1d1d1d }))
@@ -683,20 +691,28 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use navigation::{
             Back, CloseTab, FindFile, NewTab, SaveFile, Search, SplitDown, SplitRight,
             ToggleSidebar, ToggleTerminal,
         };
+        if theme::apply(self.settings.appearance(), window.appearance()) {
+            self.rich_text.clear();
+            // Repaint cached child views, including inactive terminal tabs when reopened.
+            window.refresh();
+        }
+        window.set_rem_size(theme::font_px(16.));
         div()
             .key_context("PolyCode")
             .track_focus(&self.focus)
             .size_full()
             .font_family("Segoe UI")
-            .text_size(px(13.))
+            .text_size(theme::font_px(13.))
             .bg(rgb(0x171717))
             .text_color(rgb(0xebebeb))
             .flex()
+            .relative()
+            .children(self.settings.appearance().background_layer(true))
             .on_mouse_move(
                 cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
                     this.move_sash(event, cx);

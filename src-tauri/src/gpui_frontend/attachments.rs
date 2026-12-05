@@ -1,7 +1,8 @@
 use std::{collections::HashSet, path::Path};
 
+use super::theme::rgb;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use gpui::{div, prelude::*, px, rgb, ClipboardEntry, Context, Div, Image, PathPromptOptions};
+use gpui::{div, prelude::*, px, ClipboardEntry, Context, Div, Image, PathPromptOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use url::Url;

@@ -5,7 +5,8 @@ use std::{
     time::Duration,
 };
 
-use gpui::{actions, div, prelude::*, px, rgb, App, Context, Div, Entity, KeyBinding, Window};
+use super::theme::rgb;
+use gpui::{actions, div, prelude::*, px, App, Context, Div, Entity, KeyBinding, Window};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::Manager;
@@ -1050,13 +1051,16 @@ impl Workspace {
                                             .flex_1()
                                             .min_w_0()
                                             .p_1p5()
-                                            .child(div().truncate().text_size(px(12.)).child(
-                                                if running {
-                                                    format!("• {title}")
-                                                } else {
-                                                    title.to_owned()
-                                                },
-                                            ))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(super::theme::font_px(12.))
+                                                    .child(if running {
+                                                        format!("• {title}")
+                                                    } else {
+                                                        title.to_owned()
+                                                    }),
+                                            )
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.open_session(select.clone(), cx)
                                             })),
@@ -1109,7 +1113,8 @@ impl Workspace {
             .flex()
             .flex_col()
             .min_h_0()
-            .bg(rgb(0x151515))
+            .bg(rgb(0x151515)
+                .opacity(f32::from(self.settings.appearance().sidebar_opacity.min(100)) / 100.))
             .border_r_1()
             .border_color(rgb(0x2b2b2b))
             .child(
@@ -1132,7 +1137,7 @@ impl Workspace {
                     .child("Search")
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(super::theme::font_px(11.))
                             .text_color(rgb(0x757575))
                             .child("Ctrl+K"),
                     )
@@ -1189,7 +1194,7 @@ impl Workspace {
                             .flex()
                             .py_1()
                             .px_1()
-                            .text_size(px(12.))
+                            .text_size(super::theme::font_px(12.))
                             .when(self.nav.sidebar == tab, |item| item.bg(rgb(0x282828)))
                             .child(label)
                             .on_click(
@@ -1350,19 +1355,20 @@ impl Workspace {
                                         item.bg(rgb(0x262626))
                                     })
                                     .child(
-                                        div().text_size(px(11.)).text_color(rgb(0x888888)).child(
-                                            if busy {
+                                        div()
+                                            .text_size(super::theme::font_px(11.))
+                                            .text_color(rgb(0x888888))
+                                            .child(if busy {
                                                 "•".into()
                                             } else {
                                                 provider.chars().next().unwrap_or('·').to_string()
-                                            },
-                                        ),
+                                            }),
                                     )
                                     .child(
                                         div()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(13.))
+                                            .text_size(super::theme::font_px(13.))
                                             .child(session.title.clone()),
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1400,7 +1406,7 @@ impl Workspace {
                                                 .gap_1()
                                                 .px_2()
                                                 .pb_1()
-                                                .text_size(px(11.))
+                                                .text_size(super::theme::font_px(11.))
                                                 .child(
                                                     control(format!("split-existing-{split}"))
                                                         .p_1()
@@ -1499,7 +1505,7 @@ impl Workspace {
             .gap_2()
             .items_center()
             .flex()
-            .text_size(px(11.))
+            .text_size(super::theme::font_px(11.))
             .text_color(rgb(0xa1a1a1))
             .border_t_1()
             .border_color(rgb(0x2b2b2b))

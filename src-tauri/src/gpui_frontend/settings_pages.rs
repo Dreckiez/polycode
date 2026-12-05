@@ -1,9 +1,170 @@
-use gpui::{div, prelude::*, px, rgb, Context, Div, PathPromptOptions};
+use super::super::theme::rgb;
+use gpui::{div, prelude::*, px, Context, Div, PathPromptOptions};
 
 use super::{control, provider_name, Input, Workspace};
+use crate::gpui_frontend::theme::{self, Appearance, Scheme};
 use crate::{fs, skills};
 
 impl Workspace {
+    pub(super) fn appearance_view(&self, cx: &mut Context<Self>) -> Div {
+        let settings = self.settings.appearance();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_lg().child("Appearance"))
+            .child(
+                setting("Color mode", "").child(
+                    div().flex().gap_1().children(
+                        [
+                            ("Theme", Scheme::Preset),
+                            ("Dark", Scheme::Dark),
+                            ("Light", Scheme::Light),
+                            ("System", Scheme::System),
+                        ]
+                        .into_iter()
+                        .map(|(label, scheme)| {
+                            control(format!("scheme-{label}"))
+                                .p_1()
+                                .when(settings.scheme == scheme, |button| button.bg(rgb(0x324159)))
+                                .child(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.change_appearance(cx, |settings| settings.scheme = scheme);
+                                }))
+                        }),
+                    ),
+                ),
+            )
+            .child(div().px_3().child("Theme preset"))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .px_3()
+                    .children(theme::presets().iter().map(|preset| {
+                        control(format!("theme-{}", preset.id))
+                            .p_2()
+                            .when(settings.preset == preset.id, |button| {
+                                button.bg(rgb(0x324159))
+                            })
+                            .child(preset.name.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.change_appearance(cx, |settings| {
+                                    settings.preset = preset.id.clone();
+                                    settings.scheme = Scheme::Preset;
+                                });
+                            }))
+                    })),
+            )
+            .child(appearance_percent(
+                "Interface scale",
+                settings.scale,
+                75..=150,
+                |settings, value| settings.scale = value,
+                cx,
+            ))
+            .child(appearance_percent(
+                "Sidebar opacity",
+                settings.sidebar_opacity.into(),
+                0..=100,
+                |settings, value| settings.sidebar_opacity = value as u8,
+                cx,
+            ))
+            .child(
+                setting("Chat background", "")
+                    .child(
+                        control("pick-chat-background")
+                            .p_1()
+                            .child("Choose image…")
+                            .on_click(cx.listener(|this, _, _, cx| this.pick_background(cx))),
+                    )
+                    .when(settings.background.is_some(), |row| {
+                        row.child(
+                            control("clear-chat-background")
+                                .p_1()
+                                .child("Clear")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.change_appearance(cx, |settings| {
+                                        settings.background = None
+                                    });
+                                })),
+                        )
+                    }),
+            )
+            .when(settings.background.is_some(), |page| {
+                page.child(appearance_percent(
+                    "Background opacity",
+                    settings.background_opacity.into(),
+                    0..=100,
+                    |settings, value| settings.background_opacity = value as u8,
+                    cx,
+                ))
+                .child(setting("Show background across window", "").child(
+                    toggle("background-scope", settings.whole_window).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.change_appearance(cx, |settings| {
+                                settings.whole_window = !settings.whole_window;
+                            });
+                        },
+                    )),
+                ))
+            })
+            .child(
+                setting("Restore appearance defaults", "").child(
+                    control("reset-appearance")
+                        .p_1()
+                        .child("Reset")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.change_appearance(cx, |settings| {
+                                *settings = Appearance::default()
+                            });
+                        })),
+                ),
+            )
+    }
+
+    fn change_appearance(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Appearance)) {
+        change(&mut self.settings.preferences.appearance);
+        self.save_preferences(cx);
+        cx.notify();
+    }
+
+    fn pick_background(&mut self, cx: &mut Context<Self>) {
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose chat background".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let Ok(Ok(Some(paths))) = selection.await else {
+                return;
+            };
+            let Some(path) = paths.first() else { return };
+            let supported = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "png" | "jpg" | "jpeg" | "gif" | "webp"
+                    )
+                });
+            let _ = view.update(cx, |this, cx| {
+                if supported {
+                    this.change_appearance(cx, |settings| {
+                        settings.background = Some(fs::path_to_js(path))
+                    });
+                } else {
+                    this.error = Some("Choose a PNG, JPEG, GIF, or WebP image.".into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn general_settings(&self, cx: &mut Context<Self>) -> Div {
         let settings = self.settings.general();
         div()
@@ -382,4 +543,35 @@ fn toggle(id: impl Into<gpui::ElementId>, enabled: bool) -> gpui::Stateful<Div> 
         .p_1()
         .when(enabled, |button| button.bg(rgb(0x324159)))
         .child(if enabled { "On" } else { "Off" })
+}
+
+fn appearance_percent(
+    label: &'static str,
+    value: u16,
+    range: std::ops::RangeInclusive<u16>,
+    setter: fn(&mut Appearance, u16),
+    cx: &mut Context<Workspace>,
+) -> Div {
+    let previous = value.saturating_sub(5).max(*range.start());
+    let next = value.saturating_add(5).min(*range.end());
+    setting(label, "")
+        .child(
+            control(format!("{label}-less"))
+                .p_1()
+                .aria_label(format!("Decrease {label}"))
+                .child("−")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.change_appearance(cx, |settings| setter(settings, previous));
+                })),
+        )
+        .child(div().text_sm().child(format!("{value}%")))
+        .child(
+            control(format!("{label}-more"))
+                .p_1()
+                .aria_label(format!("Increase {label}"))
+                .child("+")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.change_appearance(cx, |settings| setter(settings, next));
+                })),
+        )
 }

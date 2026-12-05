@@ -3,7 +3,8 @@ use std::{
     time::Duration,
 };
 
-use gpui::{div, prelude::*, px, rgb, BackgroundExecutor, Context, Div, Entity, FutureExt};
+use super::theme::rgb;
+use gpui::{div, prelude::*, px, BackgroundExecutor, Context, Div, Entity, FutureExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::AppHandle;

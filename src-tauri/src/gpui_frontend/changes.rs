@@ -1,4 +1,5 @@
-use gpui::{div, prelude::*, px, rgb, Context, Div};
+use super::theme::rgb;
+use gpui::{div, prelude::*, px, Context, Div};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -152,7 +153,11 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(12.)).child("Source Control"))
+                    .child(
+                        div()
+                            .text_size(super::theme::font_px(12.))
+                            .child("Source Control"),
+                    )
                     .child(
                         control("git-history-toggle")
                             .p_1()
@@ -187,7 +192,7 @@ impl Workspace {
                                     list.child(
                                         div()
                                             .p_2()
-                                            .text_size(px(12.))
+                                            .text_size(super::theme::font_px(12.))
                                             .text_color(rgb(0x999999))
                                             .child("No changes"),
                                     )
@@ -204,7 +209,7 @@ impl Workspace {
                                         .child(
                                             div()
                                                 .p_2()
-                                                .text_size(px(11.))
+                                                .text_size(super::theme::font_px(11.))
                                                 .text_color(rgb(0x999999))
                                                 .child(if staged {
                                                     "Staged changes"
@@ -227,7 +232,7 @@ impl Workspace {
                                                         .gap_1()
                                                         .py_1()
                                                         .px_2()
-                                                        .text_size(px(12.))
+                                                        .text_size(super::theme::font_px(12.))
                                                         .child(
                                                             div()
                                                                 .truncate()
@@ -304,18 +309,21 @@ impl Workspace {
                     .gap_2()
                     .child(div().flex_1().truncate().child(path))
                     .child(
-                        div().text_size(px(11.)).text_color(rgb(0x999999)).child(
-                            diff.revision
-                                .as_ref()
-                                .map(|sha| sha.chars().take(8).collect::<String>())
-                                .unwrap_or_else(|| {
-                                    if diff.staged {
-                                        "Staged".into()
-                                    } else {
-                                        "Working tree".into()
-                                    }
-                                }),
-                        ),
+                        div()
+                            .text_size(super::theme::font_px(11.))
+                            .text_color(rgb(0x999999))
+                            .child(
+                                diff.revision
+                                    .as_ref()
+                                    .map(|sha| sha.chars().take(8).collect::<String>())
+                                    .unwrap_or_else(|| {
+                                        if diff.staged {
+                                            "Staged".into()
+                                        } else {
+                                            "Working tree".into()
+                                        }
+                                    }),
+                            ),
                     )
                     .child(
                         control("close-change")
@@ -372,7 +380,7 @@ impl Workspace {
                                         .p_3()
                                         .font_family("Consolas")
                                         .whitespace_nowrap()
-                                        .text_size(px(13.))
+                                        .text_size(super::theme::font_px(13.))
                                         .child(syntax::highlighted(text.clone(), spans)),
                                 )
                         }),

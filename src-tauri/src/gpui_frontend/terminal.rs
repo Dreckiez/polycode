@@ -1,21 +1,23 @@
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 
+use super::theme::{self, rgb};
 use alacritty_terminal::{
     event::{Event, EventListener},
     grid::{Dimensions, Scroll},
     index::{Boundary, Direction, Point as GridPoint},
     term::{
         cell::Flags,
+        color::Colors,
         point_to_viewport,
         search::{RegexIter, RegexSearch},
         Config, Term, TermMode,
     },
-    vte::ansi::{CursorShape, Processor, StdSyncHandler},
+    vte::ansi::{Color, CursorShape, NamedColor, Processor, StdSyncHandler},
 };
 use gpui::{
-    div, prelude::*, px, rgb, Context, ElementId, FocusHandle, KeyDownEvent, MouseButton,
-    ScrollWheelEvent, SharedString, Window,
+    canvas, div, prelude::*, Context, ElementId, FocusHandle, FontWeight, KeyDownEvent,
+    MouseButton, Rgba, ScrollWheelEvent, SharedString, Window,
 };
 use serde::Deserialize;
 use tauri::{AppHandle, Listener, Manager};
@@ -257,30 +259,28 @@ impl Drop for Terminal {
 
 impl Render for Terminal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let window_width = window.viewport_size().width;
-        let columns = (f32::from(window_width) / 7.8).floor() as usize;
-        let size = Size {
-            columns: columns.clamp(20, 240),
-            rows: self.size.rows,
-        };
-        if size != self.size {
-            self.size = size;
-            self.term.resize(size);
-            let _ = pty::pty_resize(
-                self.app.state(),
-                self.id.clone(),
-                size.columns as u16,
-                size.rows as u16,
-            );
-        }
+        const FONT: &str = "Cascadia Mono";
+        let font_size = theme::font_px(13.);
+        let line_height = theme::font_px(17.);
+        let text_system = window.text_system();
+        let font = text_system.resolve_font(&gpui::font(FONT));
+        let advance = text_system
+            .advance(font, font_size, 'M')
+            .map(|size| size.width)
+            .unwrap_or(theme::font_px(7.8))
+            .max(gpui::px(1.));
+        let viewport = cx.weak_entity();
+        let old_size = self.size;
         let screen = self.term.renderable_content();
         let cursor = (screen.cursor.shape != CursorShape::Hidden && self.focus.is_focused(window))
             .then_some(screen.cursor.point);
-        let mut rows = vec![Vec::new(); size.rows];
+        let mut rows = vec![Vec::new(); old_size.rows];
         for cell in screen.display_iter {
             if let Some(at) = point_to_viewport(screen.display_offset, cell.point) {
                 if !cell.cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                    rows[at.line].push((cell.point, cell.cell.c));
+                    if let Some(row) = rows.get_mut(at.line) {
+                        row.push(cell.point);
+                    }
                 }
             }
         }
@@ -288,7 +288,7 @@ impl Render for Terminal {
         let regex = &mut self.urls;
         let terminal = &self.term;
         let body = rows.into_iter().enumerate().map(|(row, cells)| {
-            let line_links = cells.first().and_then(|(at, _)| {
+            let line_links = cells.first().and_then(|at| {
                 let start = terminal.line_search_left(*at);
                 let regex = regex.as_mut()?;
                 Some(
@@ -297,9 +297,10 @@ impl Render for Terminal {
                         .or_insert_with(|| plain_links(terminal, start, regex)),
                 )
             });
-            let mut runs = Vec::<(String, Option<String>, bool)>::new();
-            for (at, ch) in cells {
-                let link = if let Some(link) = terminal.grid()[at].hyperlink() {
+            let mut runs = Vec::<Run>::new();
+            for at in cells {
+                let cell = &terminal.grid()[at];
+                let link = if let Some(link) = cell.hyperlink() {
                     let uri = link.uri();
                     is_http(uri).then(|| uri.to_owned())
                 } else {
@@ -309,48 +310,72 @@ impl Render for Terminal {
                             .find_map(|(range, uri)| range.contains(&at).then(|| uri.clone()))
                     })
                 };
-                let is_cursor = cursor == Some(at);
-                if let Some((text, previous, was_cursor)) = runs.last_mut() {
-                    if *previous == link && !*was_cursor && !is_cursor {
-                        text.push(ch);
-                        text.extend(terminal.grid()[at].zerowidth().unwrap_or_default());
-                        continue;
-                    }
+                let paint = CellPaint {
+                    foreground: cell.fg,
+                    background: cell.bg,
+                    flags: cell.flags & CellPaint::FLAGS,
+                    cursor: cursor == Some(at),
+                };
+                let width = if cell.flags.contains(Flags::WIDE_CHAR) {
+                    2
+                } else {
+                    1
+                };
+                if runs
+                    .last()
+                    .is_none_or(|run| run.link != link || run.paint != paint || paint.cursor)
+                {
+                    runs.push(Run {
+                        text: String::new(),
+                        link,
+                        paint,
+                        columns: 0,
+                    });
                 }
-                let mut text = ch.to_string();
-                text.extend(terminal.grid()[at].zerowidth().unwrap_or_default());
-                runs.push((text, link, is_cursor));
+                let run = runs.last_mut().expect("a terminal cell has a run");
+                run.columns += width;
+                if paint.flags.contains(Flags::HIDDEN) {
+                    run.text.extend(std::iter::repeat_n('\u{a0}', width));
+                } else {
+                    run.text.push(if cell.c == ' ' { '\u{a0}' } else { cell.c });
+                    run.text.extend(cell.zerowidth().unwrap_or_default());
+                }
             }
             div()
                 .flex()
-                .h(px(17.))
-                .children(
-                    runs.into_iter()
-                        .enumerate()
-                        .map(|(index, (text, link, cursor))| {
-                            div()
-                                .id(ElementId::Name(SharedString::from(format!(
-                                    "pty-{row}-{index}"
-                                ))))
-                                .whitespace_nowrap()
-                                .when(cursor, |cell| {
-                                    cell.bg(rgb(0xd8d8d8)).text_color(rgb(0x151515))
-                                })
-                                .child(text.replace(' ', "\u{a0}"))
-                                .when_some(link, |element, uri| {
-                                    element.cursor_pointer().text_color(rgb(0x80b6f5)).on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Err(error) =
-                                                this.app.opener().open_url(&uri, None::<&str>)
-                                            {
-                                                this.error = Some(error.to_string());
-                                                cx.notify();
-                                            }
-                                        }),
-                                    )
-                                })
-                        }),
-                )
+                .h(line_height)
+                .line_height(line_height)
+                .children(runs.into_iter().enumerate().map(|(index, run)| {
+                    let (foreground, background) = run.paint.colors(screen.colors);
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "pty-{row}-{index}"
+                        ))))
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .w(advance * run.columns as f32)
+                        .text_color(foreground)
+                        .when_some(background, |cell, background| cell.bg(background))
+                        .when(run.paint.flags.contains(Flags::BOLD), |cell| {
+                            cell.font_weight(FontWeight::BOLD)
+                        })
+                        .when(run.paint.flags.intersects(Flags::ALL_UNDERLINES), |cell| {
+                            cell.underline()
+                        })
+                        .child(run.text)
+                        .when_some(run.link, |element, uri| {
+                            element.cursor_pointer().underline().on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if let Err(error) =
+                                        this.app.opener().open_url(&uri, None::<&str>)
+                                    {
+                                        this.error = Some(error.to_string());
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                        })
+                }))
         });
         div()
             .size_full()
@@ -359,15 +384,16 @@ impl Render for Terminal {
             .px_2()
             .py_1()
             .track_focus(&self.focus)
-            .font_family("Cascadia Mono")
-            .text_size(px(13.))
+            .font_family(FONT)
+            .text_size(font_size)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
             )
             .on_key_down(cx.listener(Self::key_down))
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
-                let rows = (f32::from(event.delta.pixel_delta(px(17.)).y) / 17.) as i32;
+            .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
+                let rows = (f32::from(event.delta.pixel_delta(line_height).y)
+                    / f32::from(line_height)) as i32;
                 this.term.scroll_display(Scroll::Delta(rows));
                 cx.notify();
                 cx.stop_propagation();
@@ -375,7 +401,131 @@ impl Render for Terminal {
             .when_some(self.error.clone(), |view, error| {
                 view.child(div().text_color(rgb(0xff9090)).child(error))
             })
-            .children(body)
+            .child(
+                div()
+                    .size_full()
+                    .relative()
+                    .overflow_hidden()
+                    .child(
+                        canvas(
+                            move |bounds, window, cx| {
+                                let size = Size {
+                                    columns: ((f32::from(bounds.size.width) / f32::from(advance))
+                                        as usize)
+                                        .clamp(2, 500),
+                                    rows: ((f32::from(bounds.size.height) / f32::from(line_height))
+                                        as usize)
+                                        .clamp(1, 250),
+                                };
+                                if size != old_size {
+                                    window.defer(cx, move |_, cx| {
+                                        let _ = viewport.update(cx, |terminal, cx| {
+                                            if terminal.size == size {
+                                                return;
+                                            }
+                                            terminal.size = size;
+                                            terminal.term.resize(size);
+                                            let _ = pty::pty_resize(
+                                                terminal.app.state(),
+                                                terminal.id.clone(),
+                                                size.columns as u16,
+                                                size.rows as u16,
+                                            );
+                                            cx.notify();
+                                        });
+                                    });
+                                }
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
+                    .children(body),
+            )
+    }
+}
+
+struct Run {
+    text: String,
+    link: Option<String>,
+    paint: CellPaint,
+    columns: usize,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct CellPaint {
+    foreground: Color,
+    background: Color,
+    flags: Flags,
+    cursor: bool,
+}
+
+impl CellPaint {
+    const FLAGS: Flags = Flags::INVERSE
+        .union(Flags::DIM)
+        .union(Flags::BOLD)
+        .union(Flags::HIDDEN)
+        .union(Flags::ALL_UNDERLINES);
+
+    fn colors(self, colors: &Colors) -> (Rgba, Option<Rgba>) {
+        let surface = rgb(0x151515);
+        if self.cursor {
+            return (
+                surface,
+                Some(resolve_color(Color::Named(NamedColor::Cursor), colors)),
+            );
+        }
+        let foreground = resolve_color(self.foreground, colors);
+        let mut foreground = if self.flags.contains(Flags::DIM) {
+            foreground.opacity(0.6)
+        } else {
+            foreground
+        };
+        let mut background = (self.background != Color::Named(NamedColor::Background)
+            || colors[NamedColor::Background].is_some())
+        .then(|| resolve_color(self.background, colors));
+        if self.flags.contains(Flags::INVERSE) {
+            let text = background.unwrap_or(surface);
+            background = Some(foreground);
+            foreground = text;
+        }
+        (foreground, background)
+    }
+}
+
+fn resolve_color(color: Color, colors: &Colors) -> Rgba {
+    let dynamic = |value: alacritty_terminal::vte::ansi::Rgb| {
+        gpui::rgb(u32::from_be_bytes([0, value.r, value.g, value.b]))
+    };
+    let index = match color {
+        Color::Spec(value) => return dynamic(value),
+        Color::Indexed(index) => usize::from(index),
+        Color::Named(name) => name as usize,
+    };
+    if let Some(value) = colors[index] {
+        return dynamic(value);
+    }
+    match index {
+        0..=15 => theme::ansi(index).unwrap_or_else(|| rgb(0xebebeb)),
+        16..=231 => {
+            let color = (index - 16) as u8;
+            let level = |value| if value == 0 { 0 } else { 55 + value * 40 };
+            gpui::rgb(u32::from_be_bytes([
+                0,
+                level(color / 36),
+                level(color / 6 % 6),
+                level(color % 6),
+            ]))
+        }
+        232..=255 => {
+            let level = 8 + ((index - 232) as u8) * 10;
+            gpui::rgb(u32::from_be_bytes([0, level, level, level]))
+        }
+        257 => rgb(0x151515),
+        258 => rgb(0xd8d8d8),
+        _ => rgb(0xebebeb),
     }
 }
 

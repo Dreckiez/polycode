@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use gpui::{div, prelude::*, px, rgb, Context, Div, FutureExt, PromptLevel, Window};
+use super::theme::rgb;
+use gpui::{div, prelude::*, px, Context, Div, FutureExt, PromptLevel, Window};
 use serde_json::{json, Value};
 use tauri::AppHandle;
 

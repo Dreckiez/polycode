@@ -11,12 +11,13 @@ use std::{
 };
 
 use super::syntax::{self, Span};
+use super::theme::rgb;
 use gpui::{
-    div, fill, point, prelude::*, px, relative, rgb, size, App, AvailableSpace, Bounds,
-    ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Font, GlobalElementId, Hsla, InspectorElementId, KeyDownEvent,
-    LayoutId, MouseButton, MouseDownEvent, Pixels, Point, ScrollHandle, Style, Task, TextAlign,
-    TextRun, UTF16Selection, Window, WrappedLine,
+    div, fill, point, prelude::*, px, relative, size, App, AvailableSpace, Bounds, ClipboardItem,
+    Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler,
+    FocusHandle, Font, GlobalElementId, Hsla, InspectorElementId, KeyDownEvent, LayoutId,
+    MouseButton, MouseDownEvent, Pixels, Point, ScrollHandle, Style, Task, TextAlign, TextRun,
+    UTF16Selection, Window, WrappedLine,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -25,7 +26,7 @@ use super::attachments::Paste;
 pub(super) struct Submit;
 
 fn line_height() -> Pixels {
-    px(21.)
+    super::theme::font_px(21.)
 }
 
 pub(super) struct Input {
@@ -54,6 +55,7 @@ struct Shape {
     width: Pixels,
     font: Font,
     color: Hsla,
+    appearance: super::theme::Style,
     lines: Rc<Vec<WrappedLine>>,
     height: Pixels,
 }
@@ -780,7 +782,7 @@ fn shape(text: &str, spans: &[Span], width: Pixels, window: &Window) -> Vec<Wrap
         }
         runs.push(TextRun {
             len: span.bytes.len(),
-            color: rgb(span.color).into(),
+            color: span.color().into(),
             ..run.clone()
         });
         offset = span.bytes.end;
@@ -793,7 +795,13 @@ fn shape(text: &str, spans: &[Span], width: Pixels, window: &Window) -> Vec<Wrap
     }
     window
         .text_system()
-        .shape_text(text.to_owned().into(), px(14.), &runs, Some(width), None)
+        .shape_text(
+            text.to_owned().into(),
+            super::theme::font_px(14.),
+            &runs,
+            Some(width),
+            None,
+        )
         .map(|lines| lines.into_iter().collect())
         .unwrap_or_default()
 }
@@ -808,9 +816,14 @@ fn measured_shape(
     let style = window.text_style();
     let font = style.font();
     let color = style.color;
+    let appearance = super::theme::style();
     let mut cache = cache.borrow_mut();
     if let Some(cached) = &*cache {
-        if cached.width == width && cached.font == font && cached.color == color {
+        if cached.width == width
+            && cached.font == font
+            && cached.color == color
+            && cached.appearance == appearance
+        {
             return (cached.lines.clone(), cached.height);
         }
     }
@@ -824,6 +837,7 @@ fn measured_shape(
         width,
         font,
         color,
+        appearance,
         lines: lines.clone(),
         height,
     });

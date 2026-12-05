@@ -6,7 +6,8 @@ use std::{
     time::Duration,
 };
 
-use gpui::{div, prelude::*, px, rgb, Context, Div, Entity, Task, Window};
+use super::theme::rgb;
+use gpui::{div, prelude::*, px, Context, Div, Entity, Task, Window};
 
 use super::{
     control,

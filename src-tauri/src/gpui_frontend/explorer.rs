@@ -1,6 +1,7 @@
 use std::{collections::HashSet, path::Path};
 
-use gpui::{div, prelude::*, px, rgb, ClipboardItem, Context, Div, Entity, PromptLevel, Window};
+use super::theme::rgb;
+use gpui::{div, prelude::*, px, ClipboardItem, Context, Div, Entity, PromptLevel, Window};
 
 use super::{
     control,

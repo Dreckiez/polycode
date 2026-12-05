@@ -7,14 +7,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{rgb, HighlightStyle, StyledText};
+use gpui::{HighlightStyle, Rgba, StyledText};
 use rquickjs::{Context, Function, Promise, Runtime};
 use serde::Deserialize;
 
 #[derive(Clone)]
 pub(super) struct Span {
     pub(super) bytes: Range<usize>,
-    pub(super) color: u32,
+    token: (&'static str, u32),
+}
+
+impl Span {
+    pub(super) fn color(&self) -> Rgba {
+        super::theme::syntax(self.token.0, self.token.1)
+    }
 }
 
 #[derive(Deserialize)]
@@ -146,8 +152,8 @@ pub(super) fn analyze(
     for token in analysis.tokens {
         let bytes = byte(token.from)..byte(token.to);
         if !bytes.is_empty() {
-            if let Some(color) = token.kind.split_whitespace().find_map(token_color) {
-                spans.push(Span { bytes, color });
+            if let Some(token) = token.kind.split_whitespace().find_map(token_style) {
+                spans.push(Span { bytes, token });
             }
         }
     }
@@ -168,25 +174,25 @@ pub(super) fn highlighted(text: String, spans: &[Span]) -> StyledText {
         (
             span.bytes.clone(),
             HighlightStyle {
-                color: Some(rgb(span.color).into()),
+                color: Some(span.color().into()),
                 ..Default::default()
             },
         )
     }))
 }
 
-fn token_color(class: &str) -> Option<u32> {
+fn token_style(class: &str) -> Option<(&'static str, u32)> {
     Some(match class {
-        "var(--syntax-keyword)" => 0xc586c0,
-        "var(--syntax-callable)" => 0xdcdcaa,
-        "var(--syntax-string)" => 0xce9178,
-        "var(--syntax-type)" => 0x4ec9b0,
-        "var(--syntax-number)" => 0xb5cea8,
-        "var(--syntax-comment)" => 0x6a9955,
-        "var(--syntax-property)" => 0x9cdcfe,
-        "var(--syntax-meta)" => 0xd7ba7d,
-        "var(--syntax-invalid)" => 0xf48771,
-        "var(--color-markdown-heading)" => 0xf9a8c9,
+        "var(--syntax-keyword)" => ("keyword", 0xc586c0),
+        "var(--syntax-callable)" => ("callable", 0xdcdcaa),
+        "var(--syntax-string)" => ("string", 0xce9178),
+        "var(--syntax-type)" => ("type", 0x4ec9b0),
+        "var(--syntax-number)" => ("number", 0xb5cea8),
+        "var(--syntax-comment)" => ("comment", 0x6a9955),
+        "var(--syntax-property)" => ("property", 0x9cdcfe),
+        "var(--syntax-meta)" => ("meta", 0xd7ba7d),
+        "var(--syntax-invalid)" => ("invalid", 0xf48771),
+        "var(--color-markdown-heading)" => ("heading", 0xf9a8c9),
         _ => return None,
     })
 }

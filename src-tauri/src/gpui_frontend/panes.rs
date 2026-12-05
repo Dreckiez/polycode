@@ -1,7 +1,8 @@
 use std::{cell::Cell, rc::Rc};
 
+use super::theme::rgb;
 use gpui::{
-    canvas, div, prelude::*, px, rgb, Context, CursorStyle, Div, MouseButton, MouseDownEvent,
+    canvas, div, prelude::*, px, Context, CursorStyle, Div, MouseButton, MouseDownEvent,
     MouseMoveEvent, Pixels,
 };
 use serde::{Deserialize, Serialize};

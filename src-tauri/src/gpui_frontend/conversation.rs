@@ -1,4 +1,5 @@
-use gpui::{div, prelude::*, px, rgb, Context, Div, Entity};
+use super::theme::rgb;
+use gpui::{div, prelude::*, px, Context, Div, Entity};
 use serde_json::{json, Value};
 use std::rc::Rc;
 use tauri::Manager;
@@ -686,7 +687,7 @@ impl Workspace {
             .flex()
             .items_center()
             .gap_1()
-            .text_size(px(12.))
+            .text_size(super::theme::font_px(12.))
             .when(writable_provider, |row| {
                 row.child(
                     control("composer-provider")

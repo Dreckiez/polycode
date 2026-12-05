@@ -17,6 +17,7 @@ pub(super) struct Preferences {
     pub(super) accounts: BTreeMap<String, BTreeMap<String, String>>,
     pub(super) preferred_provider: Option<String>,
     pub(super) general: General,
+    pub(super) appearance: super::theme::Appearance,
     pub(super) disabled_skills: Vec<String>,
     pub(super) default_models: BTreeMap<String, super::models::Choice>,
     pub(super) favorite_models: Vec<String>,

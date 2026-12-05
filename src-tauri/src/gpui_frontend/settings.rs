@@ -7,7 +7,8 @@ use std::{
     time::Duration,
 };
 
-use gpui::{div, prelude::*, px, rgb, Context, Div, Entity, PromptLevel, Task, Window};
+use super::theme::rgb;
+use gpui::{div, prelude::*, px, Context, Div, Entity, PromptLevel, Task, Window};
 use tauri::Manager;
 
 use super::{
@@ -64,6 +65,7 @@ struct PendingLogin {
 enum Section {
     #[default]
     General,
+    Appearance,
     Keybindings,
     Accounts,
     Skills,
@@ -76,6 +78,10 @@ struct ProviderEntry {
 }
 
 impl Settings {
+    pub(super) fn appearance(&self) -> &super::theme::Appearance {
+        &self.preferences.appearance
+    }
+
     pub(super) fn general(&self) -> &preferences::General {
         &self.preferences.general
     }
@@ -456,6 +462,7 @@ impl Workspace {
     pub(super) fn settings_view(&self, cx: &mut Context<Self>) -> Div {
         let sections = [
             (Section::General, "General"),
+            (Section::Appearance, "Appearance"),
             (Section::Keybindings, "Keybindings"),
             (Section::Accounts, "Models & accounts"),
             (Section::Skills, "Skills"),
@@ -463,6 +470,7 @@ impl Workspace {
         ];
         let body = match self.settings.section {
             Section::General => self.general_settings(cx),
+            Section::Appearance => self.appearance_view(cx),
             Section::Keybindings => self.keybindings_view(cx),
             Section::Accounts => self.accounts_view(cx),
             Section::Skills => self.skills_view(cx),
@@ -479,11 +487,16 @@ impl Workspace {
                     .border_r_1()
                     .border_color(rgb(0x303030))
                     .p_2()
-                    .child(div().p_2().text_size(px(14.)).child("Settings"))
+                    .child(
+                        div()
+                            .p_2()
+                            .text_size(super::theme::font_px(14.))
+                            .child("Settings"),
+                    )
                     .children(sections.into_iter().map(|(section, label)| {
                         control(label)
                             .w_full()
-                            .text_size(px(12.))
+                            .text_size(super::theme::font_px(12.))
                             .when(self.settings.section == section, |row| {
                                 row.bg(rgb(0x292929))
                             })
