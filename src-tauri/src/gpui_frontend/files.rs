@@ -764,6 +764,20 @@ impl Workspace {
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.editor_hunk(false, cx)),
                                 ),
+                        )
+                        .when(
+                            self.active_editor()
+                                .is_some_and(|editor| !editor.read(cx).selection().is_empty()),
+                            |row| {
+                                row.child(
+                                    control("add-editor-selection-to-chat")
+                                        .p_1()
+                                        .child("Add selection to chat")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.add_editor_selection(window, cx)
+                                        })),
+                                )
+                            },
                         ),
                 )
             })
@@ -909,6 +923,85 @@ impl Workspace {
             },
             cx,
         );
+    }
+
+    fn add_editor_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.files.active().map(|tab| tab.path.clone()) else {
+            return;
+        };
+        let Some(editor) = self.active_editor() else {
+            return;
+        };
+        let input = editor.read(cx);
+        let range = input.selection();
+        if range.is_empty() {
+            return;
+        }
+        let text = input.text();
+        let line_at = |at| {
+            text.as_bytes()[..at]
+                .iter()
+                .filter(|byte| **byte == b'\n')
+                .count()
+                + 1
+        };
+        let first = line_at(range.start);
+        let last = line_at(if text.as_bytes().get(range.end - 1) == Some(&b'\n') {
+            range.end - 1
+        } else {
+            range.end
+        });
+        let cwd = self
+            .session
+            .as_ref()
+            .and_then(|session| session.worktree_cwd.as_deref())
+            .unwrap_or(&self.project);
+        let absolute = fs::expand_home(&path);
+        let cwd = fs::expand_home(cwd);
+        let relative = absolute.strip_prefix(&cwd).ok().map(fs::path_to_js);
+        let file = match relative.as_deref() {
+            Some(path)
+                if !path.is_empty()
+                    && path.len() <= 120
+                    && !path.contains(|ch: char| {
+                        ch.is_whitespace() || ch.is_control() || ch == '@'
+                    })
+                    && path.split('/').all(|part| !matches!(part, "" | "." | "..")) =>
+            {
+                format!("@{path}")
+            }
+            _ => format!(
+                "`{}`",
+                relative
+                    .as_deref()
+                    .unwrap_or(&path)
+                    .replace(['`', '\r', '\n'], "'")
+            ),
+        };
+        let reference = if first == last {
+            format!("{file} (line {first})")
+        } else {
+            format!("{file} (lines {first}-{last})")
+        };
+        if self.requested_session.is_none() {
+            let new = self.create_session();
+            self.open_session_in_project(new, true, cx);
+        }
+        let Some(id) = self.requested_session.clone() else {
+            return;
+        };
+        self.focus_pane(&id, cx);
+        self.composer.update(cx, |compose, cx| {
+            let end = compose.text().len();
+            let separator = if end == 0 || compose.text().ends_with(char::is_whitespace) {
+                ""
+            } else {
+                " "
+            };
+            compose.replace(end..end, &format!("{separator}{reference} "), cx);
+            cx.notify();
+        });
+        self.composer.read(cx).focus_handle().focus(window, cx);
     }
 }
 
