@@ -19,6 +19,7 @@ struct Acp<'a> {
     events: &'a Sender<Result<Event, String>>,
     provider: Provider,
     mode: &'a str,
+    planning: bool,
     thread: Option<String>,
     permission_requests: HashMap<Value, Permission>,
     questions: HashMap<Value, Vec<Question>>,
@@ -53,7 +54,9 @@ pub(super) async fn run(
         if let Some(effort) = effort {
             args.extend(["--reasoning-effort".into(), effort.into()]);
         }
-        if mode == "full-access" {
+        if prompt.planning {
+            args.extend(["--permission-mode".into(), "plan".into()]);
+        } else if mode == "full-access" {
             args.push("--always-approve".into());
         }
         args.push("stdio".into());
@@ -65,6 +68,7 @@ pub(super) async fn run(
         events,
         provider,
         mode,
+        planning: prompt.planning,
         thread: None,
         permission_requests: HashMap::new(),
         questions: HashMap::new(),
@@ -194,6 +198,14 @@ impl Acp<'_> {
             }
         }
         match self.provider {
+            Provider::Fx if self.planning => {
+                self.request(
+                    "session/set_mode",
+                    json!({"sessionId":thread,"modeId":"ask"}),
+                    false,
+                )
+                .await?;
+            }
             Provider::Fx => {
                 self.optional(
                     "session/set_mode",
@@ -379,6 +391,14 @@ impl Acp<'_> {
             );
         }
         if matches!(method, "_x.ai/exit_plan_mode" | "x.ai/exit_plan_mode") {
+            if let Some(text) = string(params, &["plan", "text"]) {
+                self.emit(Event::Text {
+                    item: format!("plan-{id}"),
+                    role: "plan",
+                    text: text.to_owned(),
+                    append: false,
+                });
+            }
             return self.write(json!({"jsonrpc":"2.0","id":id,"result":{"outcome":"abandoned"}}));
         }
         if matches!(
@@ -413,6 +433,14 @@ impl Acp<'_> {
             .or_else(|| params.get("subject"))
             .unwrap_or(params);
         let kind = string(tool, &["kind"]).unwrap_or("other");
+        if self.planning {
+            let option = if matches!(kind, "read" | "search") {
+                choices.allow.as_deref()
+            } else {
+                choices.deny.as_deref()
+            };
+            return self.respond_to_permission(&id, option);
+        }
         let approve = self.provider == Provider::Fx
             || matches!(self.mode, "full-access" | "auto")
             || (self.mode == "auto-accept-edits"

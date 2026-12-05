@@ -26,6 +26,8 @@ pub(super) struct ActiveTurn {
     pub(super) anchor_pending: bool,
     interrupted: bool,
     pub(super) steering: Vec<QueuedMessage>,
+    planning: bool,
+    approved_plan: Option<String>,
 }
 
 struct LiveItem {
@@ -130,6 +132,10 @@ impl ActiveTurn {
                 description,
                 permissions,
             } => {
+                if self.planning {
+                    self.process.decide(id, false);
+                    return;
+                }
                 let description = if let Some(permissions) = permissions {
                     format!("{description}\n{permissions}")
                 } else {
@@ -225,6 +231,8 @@ impl Workspace {
             return;
         };
         let text = composer.read(cx).text().trim().to_owned();
+        let (text, command) = super::planning::split_command(&text);
+        let planning = command || self.draft_plans.contains(id);
         let attachments = self.draft_attachments.get(id).cloned().unwrap_or_default();
         if provider == Provider::Fx && !attachments.is_empty() {
             self.error = Some("Remove attachments before sending this message with Hermes".into());
@@ -232,15 +240,23 @@ impl Workspace {
             return;
         }
         let prompt = Prompt {
-            text,
+            text: text.to_owned(),
             attachments,
             note: self.draft_notes.get(id).cloned(),
+            planning,
+            approved_plan: None,
             referenced_notes: Vec::new(),
         };
         if prompt.is_empty() {
+            if command {
+                self.draft_plans.insert(id.to_owned());
+                composer.update(cx, |input, cx| input.clear(cx));
+                self.queue_layout_save(cx);
+                cx.notify();
+            }
             return;
         }
-        if self.can_steer_followup(id, provider) {
+        if self.can_steer_followup(id, provider, planning) {
             let message = QueuedMessage::new(prompt);
             if let Some(turn) = self.turns.get_mut(id) {
                 if turn
@@ -272,7 +288,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn can_steer_followup(&self, id: &str, provider: Provider) -> bool {
+    fn can_steer_followup(&self, id: &str, provider: Provider, planning: bool) -> bool {
         provider.supports_steer()
             && !self.settings.general().queue_follow_ups
             && !self
@@ -280,7 +296,10 @@ impl Workspace {
                 .get(id)
                 .is_some_and(|queue| !queue.messages.is_empty())
             && self.turns.get(id).is_some_and(|turn| {
-                !turn.interrupted && turn.approvals.is_empty() && turn.questions.is_empty()
+                !turn.interrupted
+                    && turn.planning == planning
+                    && turn.approvals.is_empty()
+                    && turn.questions.is_empty()
             })
     }
 
@@ -301,6 +320,26 @@ impl Workspace {
             return false;
         }
         let mut update = session_update(session);
+        if let Some(plan_id) = &prompt.approved_plan {
+            let plan = update.blocks.as_array_mut().and_then(|blocks| {
+                blocks.iter_mut().find(|block| {
+                    block["id"] == *plan_id
+                        && block["role"] == "plan"
+                        && block["plan"]["status"] == "ready"
+                })
+            });
+            let Some(plan) = plan else {
+                self.error = Some("This plan is no longer available to build".into());
+                cx.notify();
+                return false;
+            };
+            if let Some((_, edited)) = prompt.text.split_once("\n\n") {
+                let edited_plan = plan["plan"]["originalText"].as_str() != Some(edited);
+                plan["text"] = json!(edited);
+                plan["plan"]["edited"] = json!(edited_plan);
+            }
+            plan["plan"]["status"] = json!("building");
+        }
         if session.blocks.as_array().is_some_and(Vec::is_empty) {
             let title = if prompt.text.is_empty() {
                 prompt
@@ -341,6 +380,8 @@ impl Workspace {
                 anchor_pending: self.settings.general().anchor_prompt,
                 interrupted: false,
                 steering: Vec::new(),
+                planning: prompt.planning,
+                approved_plan: prompt.approved_plan.clone(),
             },
         );
         cx.spawn(async move |view, cx| {
@@ -406,10 +447,21 @@ impl Workspace {
                 queue.paused = true;
             }
         }
-        self.queue_layout_save(cx);
         if let Some(blocks) = turn.session.blocks.as_array_mut() {
             blocks.extend(turn.output.iter().map(|item| item.block(true)));
+            if turn.planning && super::planning::finish(blocks, turn.interrupted) {
+                if let Some(queue) = self.queues.get_mut(id) {
+                    queue.paused = true;
+                }
+            }
+            if let Some(plan_id) = turn.approved_plan.as_deref() {
+                if let Some(plan) = blocks.iter_mut().find(|block| block["id"] == plan_id) {
+                    plan["plan"]["status"] =
+                        json!(if turn.interrupted { "ready" } else { "built" });
+                }
+            }
         }
+        self.queue_layout_save(cx);
         self.nav.set_title(id, &turn.session.title);
         if let Some(cached) = self.session_cache.get_mut(id) {
             let record = Rc::make_mut(cached);
@@ -539,6 +591,10 @@ impl Workspace {
         composer = composer.when_some(self.queued_messages(&session.id, cx), |row, queue| {
             row.child(queue)
         });
+        if !busy {
+            composer =
+                composer.when_some(self.plan_controls(session, cx), |row, plan| row.child(plan));
+        }
         composer.child(self.composer_input(session, busy, cx))
     }
 
@@ -600,8 +656,12 @@ impl Workspace {
     fn composer_input(&self, session: &SessionRecord, busy: bool, cx: &mut Context<Self>) -> Div {
         let session_id = session.id.clone();
         let drop_session = session_id.clone();
+        let planning = self.draft_plans.contains(&session.id)
+            || self.drafts.get(&session.id).is_some_and(|input| {
+                super::planning::split_command(input.read(cx).text().trim()).1
+            });
         let steering = Provider::parse(&session.harness)
-            .is_some_and(|provider| self.can_steer_followup(&session.id, provider));
+            .is_some_and(|provider| self.can_steer_followup(&session.id, provider, planning));
         if Provider::parse(&session.harness).is_none() {
             return div()
                 .text_sm()
@@ -672,6 +732,7 @@ impl Workspace {
     fn composer_toolbar(&self, session: &SessionRecord, busy: bool, cx: &mut Context<Self>) -> Div {
         let provider_id = session.id.clone();
         let access_id = session.id.clone();
+        let plan_id = session.id.clone();
         let model_id = session.id.clone();
         let setting_id = session.id.clone();
         let model = session.model.clone();
@@ -741,19 +802,40 @@ impl Workspace {
                         })),
                 )
             })
-            .when(!busy && session.harness != "antigravity", |row| {
-                row.child(
-                    control("composer-access")
-                        .p_1()
-                        .truncate()
-                        .child(access_label(&session.runtime_mode))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.composer_options =
-                                Some(ComposerOptions::Access(access_id.clone()));
-                            cx.notify();
-                        })),
-                )
-            })
+            .when(
+                !busy
+                    && session.harness != "antigravity"
+                    && !self.draft_plans.contains(&session.id),
+                |row| {
+                    row.child(
+                        control("composer-access")
+                            .p_1()
+                            .truncate()
+                            .child(access_label(&session.runtime_mode))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.composer_options =
+                                    Some(ComposerOptions::Access(access_id.clone()));
+                                cx.notify();
+                            })),
+                    )
+                },
+            )
+            .child(
+                control("composer-planning")
+                    .p_1()
+                    .when(self.draft_plans.contains(&session.id), |button| {
+                        button.bg(rgb(0x324159))
+                    })
+                    .aria_label("Toggle Plan mode")
+                    .child(if self.draft_plans.contains(&session.id) {
+                        "Plan mode on"
+                    } else {
+                        "Plan mode"
+                    })
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.toggle_plan_draft(&plan_id, cx)),
+                    ),
+            )
             .child(div().flex_1())
             .when(session.harness != "fx", |row| {
                 row.child(
@@ -936,6 +1018,12 @@ fn user_message(prompt: &Prompt) -> Value {
     let mut block = json!({"id":uuid::Uuid::new_v4().to_string(),"role":"user","text":prompt.text});
     if !prompt.attachments.is_empty() {
         block["attachments"] = json!(prompt.attachments);
+    }
+    if prompt.planning || prompt.approved_plan.is_some() {
+        block["intent"] = json!(if prompt.planning { "plan" } else { "build" });
+    }
+    if let Some(plan_id) = &prompt.approved_plan {
+        block["approvedPlanId"] = json!(plan_id);
     }
     if let Some(note) = &prompt.note {
         block["noteCard"] =

@@ -40,6 +40,11 @@ pub(super) async fn run(
         ),
         _ => return Err("Unsupported Codex access mode".into()),
     };
+    let (approval, sandbox, sandbox_type) = if prompt.planning {
+        ("never", "read-only", "readOnly")
+    } else {
+        (approval, sandbox, sandbox_type)
+    };
     write(json!({"id":1,"method":"initialize","params":{
         "clientInfo":{"name":"polycode","title":"PolyCode","version":env!("CARGO_PKG_VERSION")},
         "capabilities":{"experimentalApi":true}
@@ -159,6 +164,15 @@ pub(super) async fn run(
                                     .cloned()
                                     .unwrap_or_else(|| json!({}))
                             });
+                        if prompt.planning {
+                            let result = if permissions.is_some() {
+                                json!({"permissions":{}})
+                            } else {
+                                json!({"decision":"decline"})
+                            };
+                            write(json!({"id":id,"result":result}))?;
+                            continue;
+                        }
                         let mode = session.runtime_mode.as_str();
                         let automatically_allowed = mode == "full-access"
                             || (mode == "auto-accept-edits"
@@ -269,6 +283,14 @@ pub(super) async fn run(
                 let mut params = json!({
                     "threadId":thread,"input":prompt.codex(),
                     "approvalPolicy":approval,"approvalsReviewer":reviewer,"sandboxPolicy":{"type":sandbox_type}
+                });
+                params["collaborationMode"] = json!({
+                    "mode": if prompt.planning { "plan" } else { "default" },
+                    "settings": {
+                        "model": model,
+                        "reasoning_effort": effort,
+                        "developer_instructions": null
+                    }
                 });
                 if let Some(model) = model {
                     params["model"] = json!(model);

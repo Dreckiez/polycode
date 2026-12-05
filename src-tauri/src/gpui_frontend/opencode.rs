@@ -32,6 +32,7 @@ struct Conversation<'a> {
     parts: HashMap<String, Part>,
     parents: HashMap<String, Option<String>>,
     prompt_options: Value,
+    planning: bool,
 }
 
 #[derive(Default)]
@@ -72,7 +73,18 @@ pub(super) async fn run(
         port,
         cwd: cwd.clone(),
     };
-    let permission = permission_rules(&session.runtime_mode);
+    let permission = if prompt.planning {
+        json!([
+            {"permission":"*","pattern":"*","action":"deny"},
+            {"permission":"read","pattern":"*","action":"allow"},
+            {"permission":"grep","pattern":"*","action":"allow"},
+            {"permission":"glob","pattern":"*","action":"allow"},
+            {"permission":"list","pattern":"*","action":"allow"},
+            {"permission":"question","pattern":"*","action":"allow"}
+        ])
+    } else {
+        permission_rules(&session.runtime_mode)
+    };
     let thread = if let Some(thread) = &session.provider_session_id {
         let path = route("session", thread, None);
         let stored = client.request("GET", &path, None).await?;
@@ -109,9 +121,17 @@ pub(super) async fn run(
     {
         return Ok(());
     }
-    let mut body = json!({
-        "agent":session.model_settings["agent"].as_str().filter(|agent| *agent != "plan" && !agent.is_empty()).unwrap_or("build"),
-    });
+    let agent = if prompt.planning {
+        "plan"
+    } else if prompt.approved_plan.is_some() {
+        "build"
+    } else {
+        session.model_settings["agent"]
+            .as_str()
+            .filter(|agent| *agent != "plan" && !agent.is_empty())
+            .unwrap_or("build")
+    };
+    let mut body = json!({ "agent":agent });
     if !model.is_empty() && model != "default" {
         let (provider, model) = model
             .split_once('/')
@@ -145,6 +165,7 @@ pub(super) async fn run(
         parts: HashMap::new(),
         parents: HashMap::new(),
         prompt_options,
+        planning: prompt.planning,
     }
     .listen()
     .await
@@ -382,6 +403,20 @@ impl Conversation<'_> {
             }
             "permission.asked" => {
                 if let Some(request) = request_id(properties) {
+                    if self.planning {
+                        let reply = match properties["permission"].as_str() {
+                            Some("read" | "grep" | "glob" | "list") => "once",
+                            _ => "reject",
+                        };
+                        self.client
+                            .request(
+                                "POST",
+                                &route("permission", request, Some("reply")),
+                                Some(json!({"reply":reply})),
+                            )
+                            .await?;
+                        return Ok(false);
+                    }
                     if self.permissions.insert(request.into()) {
                         let title = properties["permission"]
                             .as_str()

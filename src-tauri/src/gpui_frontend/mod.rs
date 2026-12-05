@@ -17,6 +17,7 @@ mod notebook;
 mod opencode;
 mod panes;
 mod pi;
+mod planning;
 mod preferences;
 mod profile_login;
 mod provider;
@@ -110,6 +111,8 @@ struct Workspace {
     drafts: HashMap<String, Entity<Input>>,
     draft_attachments: HashMap<String, Vec<attachments::Attachment>>,
     draft_notes: HashMap<String, notebook::Card>,
+    draft_plans: HashSet<String>,
+    plan_review: Option<planning::Review>,
     attachment_tasks: HashMap<String, usize>,
     attachment_preview: Option<Entity<files::Image>>,
     turns: HashMap<String, conversation::ActiveTurn>,
@@ -160,6 +163,8 @@ impl Workspace {
             drafts: HashMap::new(),
             draft_attachments: HashMap::new(),
             draft_notes: HashMap::new(),
+            draft_plans: HashSet::new(),
+            plan_review: None,
             attachment_tasks: HashMap::new(),
             attachment_preview: None,
             turns: HashMap::new(),
@@ -787,6 +792,11 @@ impl Render for Workspace {
                     return;
                 }
                 if this.attachment_preview.take().is_some() {
+                    cx.notify();
+                    return;
+                }
+                if this.plan_review.take().is_some() {
+                    this.composer.read(cx).focus_handle().focus(window, cx);
                     cx.notify();
                     return;
                 }

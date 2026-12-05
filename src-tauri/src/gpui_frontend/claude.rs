@@ -45,7 +45,12 @@ pub(super) async fn run(
         };
         args.extend(["--effort".into(), effort.into()]);
     }
-    match session.runtime_mode.as_str() {
+    match if prompt.planning {
+        "plan"
+    } else {
+        session.runtime_mode.as_str()
+    } {
+        "plan" => args.extend(["--permission-mode".into(), "plan".into()]),
         "supervised" => {}
         "auto-accept-edits" => args.extend(["--permission-mode".into(), "acceptEdits".into()]),
         "auto" => args.extend(["--permission-mode".into(), "auto".into()]),
@@ -204,6 +209,22 @@ pub(super) async fn run(
                             questions: parsed,
                         }));
                     }
+                } else if name == "ExitPlanMode" {
+                    if let Some(text) = input["plan"].as_str() {
+                        let _ = events.try_send(Ok(Event::Text {
+                            item: format!("plan-{id}"),
+                            role: "plan",
+                            text: text.to_owned(),
+                            append: false,
+                        }));
+                    }
+                    child.write(json!({"type":"control_response","response":{
+                        "subtype":"success","request_id":id,
+                        "response":{"behavior":"deny","message":"Wait for the user to review this plan in PolyCode."}
+                    }}))?;
+                } else if prompt.planning {
+                    let read_only = matches!(name, "Read" | "Grep" | "Glob" | "LS");
+                    child.write(approval_response(id, read_only, input))?;
                 } else if session.runtime_mode == "full-access" {
                     child.write(approval_response(id, true, input))?;
                 } else {

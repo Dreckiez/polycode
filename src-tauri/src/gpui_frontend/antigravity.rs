@@ -17,11 +17,15 @@ pub(super) async fn run(
         "stream-json",
         "--output-format",
         "stream-json",
-        "--dangerously-skip-permissions",
     ]
     .into_iter()
     .map(str::to_owned)
     .collect::<Vec<_>>();
+    if prompt.planning {
+        args.extend(["--mode".into(), "plan".into()]);
+    } else {
+        args.push("--dangerously-skip-permissions".into());
+    }
     if !cwd.trim().is_empty() && cwd != "~" {
         args.extend(["--add-dir".into(), cwd.clone()]);
     }

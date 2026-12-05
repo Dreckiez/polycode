@@ -123,6 +123,11 @@ impl Workspace {
         if let Some(note) = queued.prompt.note {
             self.draft_notes.insert(session.to_owned(), note);
         }
+        if queued.prompt.planning {
+            self.draft_plans.insert(session.to_owned());
+        } else {
+            self.draft_plans.remove(session);
+        }
         self.queue_layout_save(cx);
         cx.notify();
     }

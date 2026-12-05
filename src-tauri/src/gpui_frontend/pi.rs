@@ -44,6 +44,17 @@ pub(super) async fn run(
 ) -> Result<(), String> {
     let model = native_model(&session.model);
     let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
+    if prompt.planning {
+        args.extend([
+            "--tools".into(),
+            if provider == Provider::Omp {
+                "read,grep,glob,lsp"
+            } else {
+                "read,grep,find,ls"
+            }
+            .into(),
+        ]);
+    }
     if let Some(thread) = &session.provider_session_id {
         let flag = if provider == Provider::Omp {
             "--resume"

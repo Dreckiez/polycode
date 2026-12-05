@@ -118,6 +118,10 @@ pub(super) struct Prompt {
     pub(super) attachments: Vec<Attachment>,
     #[serde(default)]
     pub(super) note: Option<super::notebook::Card>,
+    #[serde(default)]
+    pub(super) planning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) approved_plan: Option<String>,
     #[serde(skip)]
     pub(super) referenced_notes: Vec<super::notebook::Card>,
 }
@@ -188,7 +192,11 @@ impl Prompt {
                 ));
             }
         }
-        text
+        if self.planning {
+            super::planning::instruction(&text)
+        } else {
+            text
+        }
     }
 
     pub(super) fn codex(&self) -> Vec<Value> {
