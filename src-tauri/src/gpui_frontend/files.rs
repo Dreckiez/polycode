@@ -266,13 +266,22 @@ impl Workspace {
         }
     }
 
-    fn reveal_file(&mut self, path: String, cx: &mut Context<Self>) {
+    pub(super) fn reveal_file(&mut self, path: String, cx: &mut Context<Self>) {
         self.file_context = None;
         self.request(
             move |_| tauri::async_runtime::block_on(fs::reveal_path(path)),
             |_, (), _| {},
             cx,
         );
+    }
+
+    pub(super) fn preview_attachment(&mut self, path: String, cx: &mut Context<Self>) {
+        if has_image_preview(&path) {
+            self.attachment_preview = Some(cx.new(|cx| Image::new(PathBuf::from(path), cx)));
+            cx.notify();
+        } else {
+            self.open_file(path, cx);
+        }
     }
 
     pub(super) fn file_context_menu(&self, cx: &mut Context<Self>) -> Div {
@@ -361,13 +370,7 @@ impl Workspace {
                 content: FileContent::Loading,
             });
         }
-        let extension = Path::new(&path).extension().and_then(|ext| ext.to_str());
-        if extension.is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg"
-            )
-        }) {
+        if has_image_preview(&path) {
             let image = cx.new(|cx| Image::new(PathBuf::from(&path), cx));
             if let Some(tab) = self.files.tabs.iter_mut().find(|tab| tab.path == path) {
                 tab.content = FileContent::Image(Some(image));
@@ -680,6 +683,18 @@ impl Workspace {
             _ => None,
         }
     }
+}
+
+fn has_image_preview(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" | "tif" | "tiff"
+            )
+        })
 }
 
 pub(super) struct Image {

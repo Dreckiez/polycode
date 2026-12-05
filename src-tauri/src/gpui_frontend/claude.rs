@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use super::attachments::Prompt;
 use async_channel::Sender;
 use serde_json::{json, Value};
 
@@ -10,7 +11,7 @@ use crate::session_store::SessionUpsert;
 pub(super) async fn run(
     mut child: Child,
     session: SessionUpsert,
-    prompt: String,
+    mut prompt: Prompt,
     events: &Sender<Result<Event, String>>,
 ) -> Result<(), String> {
     let cwd = session.worktree_cwd.as_ref().unwrap_or(&session.cwd);
@@ -84,11 +85,9 @@ pub(super) async fn run(
     ]);
     child.spawn(args, cwd.clone(), session.provider_account_id.as_deref())?;
     child.write(json!({"type":"control_request","request_id":"initialize","request":{"subtype":"initialize"}}))?;
-    let prompt = if effort == Some("ultrathink") {
-        format!("ultrathink: {prompt}")
-    } else {
-        prompt
-    };
+    if effort == Some("ultrathink") {
+        prompt.text = format!("ultrathink: {}", prompt.text);
+    }
     let mut sent = false;
     let mut assistant_seen = false;
     let mut assistant_message = String::new();
@@ -152,7 +151,8 @@ pub(super) async fn run(
                 .filter(|id| !id.is_empty())
                 .unwrap_or(&thread);
             let _ = events.try_send(Ok(Event::Thread(bound.to_owned())));
-            child.write(json!({"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"text","text":prompt}]}}))?;
+            let content = prompt.claude().await;
+            child.write(json!({"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":content}}))?;
             sent = true;
         }
         match kind {

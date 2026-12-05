@@ -1,5 +1,6 @@
 mod acp;
 mod antigravity;
+mod attachments;
 mod backend;
 mod changes;
 mod claude;
@@ -98,6 +99,9 @@ struct Workspace {
     layout_revision: Arc<AtomicU64>,
     rich_text: rich_text::Cache,
     drafts: HashMap<String, Entity<Input>>,
+    draft_attachments: HashMap<String, Vec<attachments::Attachment>>,
+    attachment_tasks: HashMap<String, usize>,
+    attachment_preview: Option<Entity<files::Image>>,
     turns: HashMap<String, conversation::ActiveTurn>,
     finished_turns: HashMap<String, (String, String, i64)>,
     saving_sessions: HashSet<String>,
@@ -147,6 +151,9 @@ impl Workspace {
             layout_revision: Arc::new(AtomicU64::new(0)),
             rich_text: rich_text::Cache::default(),
             drafts: HashMap::new(),
+            draft_attachments: HashMap::new(),
+            attachment_tasks: HashMap::new(),
+            attachment_preview: None,
             turns: HashMap::new(),
             finished_turns: HashMap::new(),
             saving_sessions: HashSet::new(),
@@ -372,6 +379,12 @@ impl Workspace {
     fn install_draft(&mut self, id: String, text: String, cx: &mut Context<Self>) -> Entity<Input> {
         let mut previous = text.clone();
         let input = cx.new(|cx| Input::new(text, cx));
+        input.update(cx, |input, _| input.accept_attachments());
+        let session = id.clone();
+        cx.subscribe(&input, move |view, _, paste: &attachments::Paste, cx| {
+            view.add_attachments(session.clone(), paste.clone(), cx);
+        })
+        .detach();
         cx.observe(&input, move |view, input, cx| {
             let text = input.read(cx).text();
             if text != previous {
@@ -920,6 +933,10 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &Back, window, cx| {
+                if this.attachment_preview.take().is_some() {
+                    cx.notify();
+                    return;
+                }
                 if this.editor_search.is_some() {
                     this.close_editor_find(window, cx);
                     return;
@@ -1055,6 +1072,34 @@ impl Render for Workspace {
                     .children(self.account_menu(cx))
                     .child(self.footer(cx)),
             )
+            .when_some(self.attachment_preview.clone(), |view, image| {
+                view.child(
+                    div()
+                        .id("attachment-lightbox")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .p_5()
+                        .gap_2()
+                        .occlude()
+                        .bg(gpui::rgba(0x0b0b0be8))
+                        .child(
+                            div().flex().justify_end().child(
+                                control("close-attachment-preview")
+                                    .aria_label("Close image preview")
+                                    .child("Close")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.attachment_preview = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                        .child(div().flex_1().min_h_0().child(image)),
+                )
+            })
     }
 }
 

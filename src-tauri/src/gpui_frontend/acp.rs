@@ -1,5 +1,6 @@
 use std::{collections::HashMap, time::Duration};
 
+use super::attachments::Prompt;
 use async_channel::Sender;
 use gpui::{BackgroundExecutor, FutureExt};
 use serde_json::{json, Value};
@@ -30,7 +31,7 @@ pub(super) async fn run(
     mut child: Child,
     provider: Provider,
     session: SessionUpsert,
-    prompt: String,
+    prompt: Prompt,
     events: &Sender<Result<Event, String>>,
     executor: BackgroundExecutor,
 ) -> Result<(), String> {
@@ -100,7 +101,7 @@ impl Acp<'_> {
         session: &SessionUpsert,
         model: &str,
         effort: Option<&str>,
-        prompt: String,
+        prompt: Prompt,
     ) -> Result<(), Failure> {
         let init = self
             .request(
@@ -232,9 +233,10 @@ impl Acp<'_> {
                 }
             }
         }
+        let content = prompt.acp().await;
         self.request(
             "session/prompt",
-            json!({"sessionId":thread,"prompt":[{"type":"text","text":prompt}]}),
+            json!({"sessionId":thread,"prompt":content}),
             true,
         )
         .await?;

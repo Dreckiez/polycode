@@ -3,6 +3,7 @@ use std::{
     time::Duration,
 };
 
+use super::attachments::Prompt;
 use async_channel::Sender;
 use gpui::{BackgroundExecutor, FutureExt};
 use serde_json::{json, Value};
@@ -43,7 +44,7 @@ struct Part {
 pub(super) async fn run(
     mut child: Child,
     session: SessionUpsert,
-    prompt: String,
+    prompt: Prompt,
     events: &Sender<Result<Event, String>>,
     executor: BackgroundExecutor,
 ) -> Result<(), String> {
@@ -109,7 +110,7 @@ pub(super) async fn run(
     }
     let mut body = json!({
         "agent":session.model_settings["agent"].as_str().filter(|agent| *agent != "plan" && !agent.is_empty()).unwrap_or("build"),
-        "parts":[{"type":"text","text":prompt}]
+        "parts":prompt.opencode()
     });
     if !model.is_empty() && model != "default" {
         let (provider, model) = model

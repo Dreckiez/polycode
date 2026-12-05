@@ -1,3 +1,4 @@
+use super::attachments::Prompt;
 use async_channel::Sender;
 use serde_json::{json, Value};
 
@@ -7,7 +8,7 @@ use crate::session_store::SessionUpsert;
 pub(super) async fn run(
     mut child: Child,
     session: SessionUpsert,
-    prompt: String,
+    prompt: Prompt,
     events: &Sender<Result<Event, String>>,
 ) -> Result<(), String> {
     let cwd = session.worktree_cwd.as_ref().unwrap_or(&session.cwd);
@@ -48,7 +49,9 @@ pub(super) async fn run(
     }
     args.push("-p=".into());
     child.spawn(args, cwd.clone(), session.provider_account_id.as_deref())?;
-    child.write(json!({"event":"user","message":{"content":[{"type":"text","text":prompt}]}}))?;
+    child.write(
+        json!({"event":"user","message":{"content":[{"type":"text","text":prompt.paths()}]}}),
+    )?;
     let mut response_seen = false;
     let mut auth_required = false;
     let mut tool_parameters = std::collections::HashMap::<u64, (String, Value)>::new();

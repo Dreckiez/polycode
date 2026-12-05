@@ -480,6 +480,7 @@ pub(super) fn stored_message(
                         let path = attachment["path"]
                             .as_str()
                             .and_then(|path| resolve_path(path, cwd));
+                        let folder = attachment["mimeType"] == "inode/directory";
                         let chip = div()
                             .rounded_md()
                             .bg(rgb(0x2b2b2b))
@@ -494,7 +495,11 @@ pub(super) fn stored_message(
                                     .child(name)
                                     .on_click(move |_, _, cx| {
                                         let _ = workspace.update(cx, |view, cx| {
-                                            view.open_file(path.clone(), cx)
+                                            if folder {
+                                                view.reveal_file(path.clone(), cx);
+                                            } else {
+                                                view.preview_attachment(path.clone(), cx);
+                                            }
                                         });
                                     }),
                             ),

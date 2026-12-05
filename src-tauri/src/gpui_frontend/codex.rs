@@ -1,3 +1,4 @@
+use super::attachments::Prompt;
 use async_channel::Sender;
 use serde_json::{json, Value};
 
@@ -10,7 +11,7 @@ use crate::session_store::SessionUpsert;
 pub(super) async fn run(
     mut child: Child,
     session: SessionUpsert,
-    prompt: String,
+    prompt: Prompt,
     events: &Sender<Result<Event, String>>,
 ) -> Result<(), String> {
     let cwd = session.worktree_cwd.as_ref().unwrap_or(&session.cwd);
@@ -230,7 +231,7 @@ pub(super) async fn run(
                     .ok_or("Codex did not return a thread ID")?;
                 let _ = events.try_send(Ok(Event::Thread(thread.to_owned())));
                 let mut params = json!({
-                    "threadId":thread,"input":[{"type":"text","text":prompt}],
+                    "threadId":thread,"input":prompt.codex(),
                     "approvalPolicy":approval,"approvalsReviewer":reviewer,"sandboxPolicy":{"type":sandbox_type}
                 });
                 if let Some(model) = model {

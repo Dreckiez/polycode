@@ -3,6 +3,7 @@ use std::{
     time::Duration,
 };
 
+use super::attachments::Prompt;
 use async_channel::Sender;
 use gpui::{BackgroundExecutor, FutureExt};
 use serde_json::{json, Value};
@@ -34,7 +35,7 @@ pub(super) async fn run(
     mut child: Child,
     provider: Provider,
     session: SessionUpsert,
-    prompt: String,
+    prompt: Prompt,
     events: &Sender<Result<Event, String>>,
     executor: BackgroundExecutor,
 ) -> Result<(), String> {
@@ -89,7 +90,7 @@ impl Rpc<'_> {
         provider: Provider,
         resumed: Option<&str>,
         settings: &Value,
-        prompt: String,
+        prompt: Prompt,
     ) -> Result<(), String> {
         let state = self.command(json!({"type":"get_state"})).await?;
         let session_id = state["sessionId"].as_str().filter(|id| {
@@ -128,7 +129,7 @@ impl Rpc<'_> {
             }
         }
 
-        let request = self.write_command(json!({"type":"prompt","message":prompt}))?;
+        let request = self.write_command(prompt.pi().await)?;
         let mut error = None;
         let mut retrying = false;
         let mut compacting = false;

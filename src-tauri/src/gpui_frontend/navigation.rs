@@ -158,6 +158,7 @@ pub(super) struct SavedLayout {
     surfaces: BTreeMap<String, SavedSurfaces>,
     blank_sessions: Vec<SessionRecord>,
     drafts: BTreeMap<String, String>,
+    draft_attachments: BTreeMap<String, Vec<super::attachments::Attachment>>,
     sidebar_open: bool,
 }
 
@@ -512,6 +513,7 @@ impl Workspace {
         for (id, text) in layout.drafts {
             self.install_draft(id, text, cx);
         }
+        self.draft_attachments = layout.draft_attachments.into_iter().collect();
         self.open_project(layout.project, layout.active, cx);
     }
 
@@ -591,6 +593,12 @@ impl Workspace {
             surfaces,
             blank_sessions,
             drafts,
+            draft_attachments: self
+                .draft_attachments
+                .iter()
+                .filter(|(_, files)| !files.is_empty())
+                .map(|(id, files)| (id.clone(), files.clone()))
+                .collect(),
             sidebar_open: self.nav.sidebar_open,
         }
     }

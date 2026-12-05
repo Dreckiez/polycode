@@ -20,6 +20,8 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::attachments::Paste;
+
 fn line_height() -> Pixels {
     px(21.)
 }
@@ -34,6 +36,7 @@ pub(super) struct Input {
     shape: Rc<RefCell<Option<Shape>>>,
     scroll: ScrollHandle,
     dragging: bool,
+    composer: bool,
     vertical_x: Option<Pixels>,
     revision: u64,
     undo: VecDeque<Edit>,
@@ -89,6 +92,7 @@ impl Input {
             shape: Rc::default(),
             scroll: ScrollHandle::new(),
             dragging: false,
+            composer: false,
             vertical_x: None,
             revision: 0,
             undo: VecDeque::new(),
@@ -109,6 +113,10 @@ impl Input {
 
     pub(super) fn text(&self) -> &str {
         &self.text
+    }
+
+    pub(super) fn accept_attachments(&mut self) {
+        self.composer = true;
     }
 
     pub(super) fn revision(&self) -> u64 {
@@ -427,8 +435,16 @@ impl Input {
                     }
                 }
                 "v" => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        self.replace(selected, &text, cx);
+                    if let Some(item) = cx.read_from_clipboard() {
+                        if let Some(paste) = self
+                            .composer
+                            .then(|| Paste::from_clipboard(&item))
+                            .flatten()
+                        {
+                            cx.emit(paste);
+                        } else if let Some(text) = item.text() {
+                            self.replace(selected, &text, cx);
+                        }
                     }
                 }
                 "z" if shift => self.redo(cx),
@@ -551,6 +567,8 @@ impl Input {
         self.text.len()
     }
 }
+
+impl gpui::EventEmitter<Paste> for Input {}
 
 impl EntityInputHandler for Input {
     fn text_for_range(

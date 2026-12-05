@@ -4,6 +4,7 @@ use std::rc::Rc;
 use tauri::Manager;
 
 use super::{
+    attachments::Prompt,
     control,
     input::Input,
     navigation::provider_name,
@@ -200,7 +201,10 @@ impl Workspace {
         let Some(session) = self.session_cache.get(id) else {
             return;
         };
-        if self.turns.contains_key(id) || self.saving_sessions.contains(id) {
+        if self.turns.contains_key(id)
+            || self.saving_sessions.contains(id)
+            || self.attachment_tasks.contains_key(id)
+        {
             return;
         }
         let Some(provider) = Provider::parse(&session.harness) else {
@@ -209,13 +213,28 @@ impl Workspace {
         let Some(composer) = self.drafts.get(id).cloned() else {
             return;
         };
-        let prompt = composer.read(cx).text().trim().to_owned();
+        let text = composer.read(cx).text().trim().to_owned();
+        let attachments = self.draft_attachments.get(id).cloned().unwrap_or_default();
+        if provider == Provider::Fx && !attachments.is_empty() {
+            self.error = Some("Remove attachments before sending this message with Hermes".into());
+            cx.notify();
+            return;
+        }
+        let prompt = Prompt { text, attachments };
         if prompt.is_empty() {
             return;
         }
         let mut update = session_update(session);
         if session.blocks.as_array().is_some_and(Vec::is_empty) {
-            update.title = prompt
+            let title = if prompt.text.is_empty() {
+                prompt
+                    .attachments
+                    .first()
+                    .map_or("Attachment", |file| file.name.as_str())
+            } else {
+                &prompt.text
+            };
+            update.title = title
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ")
@@ -223,10 +242,12 @@ impl Workspace {
                 .take(64)
                 .collect();
         }
-        append_block(&mut update, "user", prompt.clone());
+        append_user_message(&mut update, &prompt);
         self.error = None;
         self.composer_options = None;
+        self.draft_attachments.remove(id);
         composer.update(cx, |input, cx| input.clear(cx));
+        self.queue_layout_save(cx);
         let (process, events) = provider::start(
             self.backend.clone(),
             provider,
@@ -364,6 +385,7 @@ impl Workspace {
 
     pub(super) fn composer_view(&self, session: &SessionRecord, cx: &mut Context<Self>) -> Div {
         let session_id = session.id.clone();
+        let drop_session = session_id.clone();
         if let Some(turn) = self.turns.get(&session.id) {
             return div()
                 .flex()
@@ -425,6 +447,14 @@ impl Workspace {
             .bg(rgb(0x212121))
             .rounded_md()
             .p_2()
+            .when(
+                session.harness != "fx"
+                    || self
+                        .draft_attachments
+                        .get(&session.id)
+                        .is_some_and(|files| !files.is_empty()),
+                |composer| composer.child(self.attachment_chips(&session.id, cx)),
+            )
             .child(
                 div()
                     .id("message-input")
@@ -432,13 +462,23 @@ impl Workspace {
                     .min_w_0()
                     .max_h(px(128.))
                     .overflow_y_scroll()
+                    .when(session.harness != "fx", |field| {
+                        field.on_drop(cx.listener(
+                            move |this, paths: &gpui::ExternalPaths, _, cx| {
+                                this.drop_attachments(drop_session.clone(), paths, cx);
+                            },
+                        ))
+                    })
                     .p_2()
                     .children(self.drafts.get(&session.id).cloned()),
             )
-            .child(self.composer_toolbar(session, cx).child(
-                control("send-message").child("Send").on_click(
-                    cx.listener(move |this, _, _, cx| this.send_message(&session_id, cx)),
-                ),
+            .child(self.composer_toolbar(session, cx).when(
+                !self.attachment_tasks.contains_key(&session.id),
+                |row| {
+                    row.child(control("send-message").child("Send").on_click(
+                        cx.listener(move |this, _, _, cx| this.send_message(&session_id, cx)),
+                    ))
+                },
             ))
             .child(self.composer_options_view(session, cx))
     }
@@ -448,6 +488,8 @@ impl Workspace {
         let access_id = session.id.clone();
         let model_id = session.id.clone();
         let model = session.model.clone();
+        let file_session = session.id.clone();
+        let folder_session = file_session.clone();
         let label = provider_name(&session.harness).to_owned();
         let writable_provider = session.provider_session_id.is_none()
             && session.blocks.as_array().is_some_and(Vec::is_empty);
@@ -503,6 +545,24 @@ impl Workspace {
                 )
             })
             .child(div().flex_1())
+            .when(session.harness != "fx", |row| {
+                row.child(
+                    control("attach-files")
+                        .p_1()
+                        .child("Attach files")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.pick_attachments(file_session.clone(), false, cx)
+                        })),
+                )
+                .child(
+                    control("attach-folder")
+                        .p_1()
+                        .child("Attach folder")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.pick_attachments(folder_session.clone(), true, cx)
+                        })),
+                )
+            })
     }
 
     fn composer_options_view(&self, session: &SessionRecord, cx: &mut Context<Self>) -> Div {
@@ -635,9 +695,14 @@ fn access_label(mode: &str) -> &'static str {
         .unwrap_or("Access mode")
 }
 
-fn append_block(session: &mut SessionUpsert, role: &str, text: String) {
+fn append_user_message(session: &mut SessionUpsert, prompt: &Prompt) {
     if let Some(blocks) = session.blocks.as_array_mut() {
-        blocks.push(json!({"id":uuid::Uuid::new_v4().to_string(),"role":role,"text":text}));
+        let mut block =
+            json!({"id":uuid::Uuid::new_v4().to_string(),"role":"user","text":prompt.text});
+        if !prompt.attachments.is_empty() {
+            block["attachments"] = json!(prompt.attachments);
+        }
+        blocks.push(block);
     }
 }
 

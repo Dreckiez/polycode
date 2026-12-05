@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use super::attachments::Prompt;
 use async_channel::{Receiver, Sender};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -301,7 +302,7 @@ pub(super) fn start(
     app: AppHandle,
     provider: Provider,
     session: SessionUpsert,
-    prompt: String,
+    prompt: Prompt,
     executor: gpui::BackgroundExecutor,
 ) -> (Turn, Receiver<Result<Event, String>>) {
     let (child, turn) = Child::new(app, provider);
