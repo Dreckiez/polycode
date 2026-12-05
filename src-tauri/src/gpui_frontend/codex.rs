@@ -87,7 +87,7 @@ pub(super) async fn run(
                 Ok(message) => message,
                 Err(_) => continue,
             },
-            Message::Stderr(_) => continue,
+            Message::Stderr(_) | Message::Stream(_) | Message::StreamEnded(_) => continue,
         };
         if let Some(method) = message["method"].as_str() {
             let params = &message["params"];

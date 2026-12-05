@@ -102,7 +102,7 @@ pub(super) async fn run(
                 Ok(event) => event,
                 Err(_) => continue,
             },
-            Message::Stderr(_) => continue,
+            Message::Stderr(_) | Message::Stream(_) | Message::StreamEnded(_) => continue,
             Message::Stop => return Ok(()),
             Message::Ended(_) => return Err("Claude Code closed before finishing the turn".into()),
             Message::Decide { id, allow } => {

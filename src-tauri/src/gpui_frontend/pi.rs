@@ -380,7 +380,7 @@ impl Rpc<'_> {
                         .take()
                         .unwrap_or_else(|| format!("The provider exited ({code:?})")))
                 }
-                Message::Stderr(_) => {}
+                Message::Stderr(_) | Message::Stream(_) | Message::StreamEnded(_) => {}
             }
         }
         Err("The provider connection closed".into())

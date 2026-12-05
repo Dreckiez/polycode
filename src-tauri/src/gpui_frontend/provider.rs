@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use async_channel::{Receiver, Sender};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -14,18 +16,20 @@ pub(super) enum Provider {
     Cursor,
     Fx,
     Grok,
+    OpenCode,
     Omp,
     Pi,
 }
 
 impl Provider {
-    pub(super) const ALL: [Self; 8] = [
+    pub(super) const ALL: [Self; 9] = [
         Self::Antigravity,
         Self::Claude,
         Self::Codex,
         Self::Cursor,
         Self::Fx,
         Self::Grok,
+        Self::OpenCode,
         Self::Omp,
         Self::Pi,
     ];
@@ -46,6 +50,7 @@ impl Provider {
             Self::Cursor => "cursor",
             Self::Fx => "fx",
             Self::Grok => "grok",
+            Self::OpenCode => "opencode",
             Self::Omp => "omp",
             Self::Pi => "pi",
         }
@@ -59,6 +64,7 @@ impl Provider {
             Self::Cursor => harness::harness_resolve_cursor(),
             Self::Fx => harness::harness_resolve_fx(),
             Self::Grok => harness::harness_resolve_grok(),
+            Self::OpenCode => harness::harness_resolve_opencode(),
             Self::Omp => harness::harness_resolve_omp(),
             Self::Pi => harness::harness_resolve_pi(),
         }
@@ -105,6 +111,8 @@ pub(super) enum Message {
     Ended(Option<i32>),
     Decide { id: Value, allow: bool },
     Answer { id: Value, answers: Vec<Answer> },
+    Stream(String),
+    StreamEnded(Option<String>),
     Stop,
 }
 
@@ -120,6 +128,14 @@ struct Output {
 struct Exit {
     session_id: String,
     code: Option<i32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamOutput {
+    session_id: String,
+    data: Option<String>,
+    error: Option<String>,
 }
 
 pub(super) struct Turn(Sender<Message>);
@@ -147,10 +163,12 @@ impl Drop for Turn {
 pub(super) struct Child {
     app: AppHandle,
     id: String,
-    listeners: [EventId; 3],
+    listeners: Vec<EventId>,
     inbox: Receiver<Message>,
+    commands: Sender<Message>,
     provider: Provider,
     running: bool,
+    streaming: bool,
 }
 
 impl Child {
@@ -187,10 +205,12 @@ impl Child {
             Self {
                 app,
                 id,
-                listeners: [stdout, stderr, exit],
+                listeners: vec![stdout, stderr, exit],
                 inbox,
+                commands: commands.clone(),
                 provider,
                 running: false,
+                streaming: false,
             },
             Turn(commands),
         )
@@ -229,12 +249,47 @@ impl Child {
     pub(super) async fn read(&self) -> Result<Message, async_channel::RecvError> {
         self.inbox.recv().await
     }
+
+    pub(super) fn open_stream(
+        &mut self,
+        url: String,
+        headers: HashMap<String, String>,
+    ) -> Result<(), String> {
+        for (name, terminal) in [("harness-sse", false), ("harness-sse-end", true)] {
+            let id = self.id.clone();
+            let commands = self.commands.clone();
+            self.listeners.push(self.app.listen(name, move |event| {
+                if let Ok(output) = serde_json::from_str::<StreamOutput>(event.payload()) {
+                    if output.session_id == id {
+                        let message = if terminal {
+                            Message::StreamEnded(output.error)
+                        } else {
+                            Message::Stream(output.data.unwrap_or_default())
+                        };
+                        let _ = commands.try_send(message);
+                    }
+                }
+            }));
+        }
+        harness::harness_sse_open(
+            self.app.clone(),
+            self.app.state(),
+            self.id.clone(),
+            url,
+            Some(headers),
+        )?;
+        self.streaming = true;
+        Ok(())
+    }
 }
 
 impl Drop for Child {
     fn drop(&mut self) {
-        for listener in self.listeners {
+        for listener in self.listeners.drain(..) {
             self.app.unlisten(listener);
+        }
+        if self.streaming {
+            let _ = harness::harness_sse_close(self.app.state(), self.id.clone());
         }
         if self.running {
             let _ = harness::harness_kill(self.app.state(), self.id.clone());
@@ -278,6 +333,9 @@ pub(super) fn start(
             }
             Provider::Omp | Provider::Pi => {
                 super::pi::run(child, provider, session, prompt, &events, executor).await
+            }
+            Provider::OpenCode => {
+                super::opencode::run(child, session, prompt, &events, executor).await
             }
         };
         if let Err(error) = result {

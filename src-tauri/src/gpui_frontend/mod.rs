@@ -8,6 +8,7 @@ mod conversation;
 mod files;
 mod input;
 mod navigation;
+mod opencode;
 mod panes;
 mod pi;
 mod preferences;

@@ -338,7 +338,7 @@ impl Acp<'_> {
                     )));
                 }
                 Err(_) => return Err(Failure::Transport("The provider connection closed".into())),
-                Ok(Message::Stderr(_)) => {}
+                Ok(Message::Stderr(_) | Message::Stream(_) | Message::StreamEnded(_)) => {}
             }
         }
     }
