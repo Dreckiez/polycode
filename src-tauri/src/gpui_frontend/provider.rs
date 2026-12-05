@@ -272,7 +272,11 @@ impl Child {
     }
 
     pub(super) async fn read(&self) -> Result<Message, async_channel::RecvError> {
-        self.inbox.recv().await
+        let mut message = self.inbox.recv().await?;
+        if let Message::Steer { prompt, .. } = &mut message {
+            prompt.load_note_mentions(self.app.clone()).await;
+        }
+        Ok(message)
     }
 
     pub(super) fn open_stream(
@@ -326,7 +330,7 @@ pub(super) fn start(
     app: AppHandle,
     provider: Provider,
     session: SessionUpsert,
-    prompt: Prompt,
+    mut prompt: Prompt,
     executor: gpui::BackgroundExecutor,
 ) -> (Turn, Receiver<Result<Event, String>>) {
     let (child, turn) = Child::new(app, provider);
@@ -349,6 +353,7 @@ pub(super) fn start(
             }
             _ => {}
         }
+        prompt.load_note_mentions(child.app.clone()).await;
         let result = match provider {
             Provider::Codex => super::codex::run(child, session, prompt, &events).await,
             Provider::Antigravity => super::antigravity::run(child, session, prompt, &events).await,

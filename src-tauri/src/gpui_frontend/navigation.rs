@@ -159,6 +159,8 @@ pub(super) struct SavedLayout {
     blank_sessions: Vec<SessionRecord>,
     drafts: BTreeMap<String, String>,
     draft_attachments: BTreeMap<String, Vec<super::attachments::Attachment>>,
+    draft_notes: BTreeMap<String, super::notebook::Card>,
+    selected_note: Option<String>,
     queues: BTreeMap<String, super::queue::Queue>,
     sidebar_open: bool,
 }
@@ -515,6 +517,8 @@ impl Workspace {
             self.install_draft(id, text, cx);
         }
         self.draft_attachments = layout.draft_attachments.into_iter().collect();
+        self.draft_notes = layout.draft_notes.into_iter().collect();
+        self.notes.selected = layout.selected_note;
         self.queues = layout
             .queues
             .into_iter()
@@ -625,6 +629,12 @@ impl Workspace {
                 .filter(|(_, files)| !files.is_empty())
                 .map(|(id, files)| (id.clone(), files.clone()))
                 .collect(),
+            draft_notes: self
+                .draft_notes
+                .iter()
+                .map(|(id, card)| (id.clone(), card.clone()))
+                .collect(),
+            selected_note: self.notes.selected.clone(),
             queues,
             sidebar_open: self.nav.sidebar_open,
         }

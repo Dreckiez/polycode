@@ -13,6 +13,7 @@ mod files;
 mod input;
 mod models;
 mod navigation;
+mod notebook;
 mod opencode;
 mod panes;
 mod pi;
@@ -40,10 +41,7 @@ use gpui::{
 };
 use tauri::{AppHandle, Manager};
 
-use crate::{
-    notes::{self, Note, NoteUpsert},
-    session_store::{self, SessionRecord, SessionSummary},
-};
+use crate::session_store::{self, SessionRecord, SessionSummary};
 use input::Input;
 use navigation::{Navigation, SavedLayout, Sidebar};
 
@@ -105,16 +103,14 @@ struct Workspace {
     rich_text: rich_text::Cache,
     drafts: HashMap<String, Entity<Input>>,
     draft_attachments: HashMap<String, Vec<attachments::Attachment>>,
+    draft_notes: HashMap<String, notebook::Card>,
     attachment_tasks: HashMap<String, usize>,
     attachment_preview: Option<Entity<files::Image>>,
     turns: HashMap<String, conversation::ActiveTurn>,
     finished_turns: HashMap<String, (String, String, i64)>,
     saving_sessions: HashSet<String>,
     queues: HashMap<String, queue::Queue>,
-    notes: Vec<Note>,
-    selected_note: Option<String>,
-    note_drafts: HashMap<String, NoteDraft>,
-    note_menu: Option<String>,
+    notes: notebook::Notebook,
     show_notes: bool,
     beside: bool,
     files: files::Files,
@@ -132,11 +128,6 @@ struct Workspace {
     terminal: dock::Dock,
     updates: Vec<String>,
     error: Option<String>,
-}
-
-struct NoteDraft {
-    title: Entity<Input>,
-    body: Entity<Input>,
 }
 
 impl Workspace {
@@ -162,16 +153,14 @@ impl Workspace {
             rich_text: rich_text::Cache::default(),
             drafts: HashMap::new(),
             draft_attachments: HashMap::new(),
+            draft_notes: HashMap::new(),
             attachment_tasks: HashMap::new(),
             attachment_preview: None,
             turns: HashMap::new(),
             finished_turns: HashMap::new(),
             saving_sessions: HashSet::new(),
             queues: HashMap::new(),
-            notes: Vec::new(),
-            selected_note: None,
-            note_drafts: HashMap::new(),
-            note_menu: None,
+            notes: notebook::Notebook::default(),
             show_notes: false,
             beside: false,
             files: files::Files::default(),
@@ -483,221 +472,6 @@ impl Workspace {
         );
     }
 
-    fn open_notes(&mut self, cx: &mut Context<Self>) {
-        if !self.settings.general().notes_enabled {
-            return;
-        }
-        self.nav.close_overlays();
-        self.settings_open = false;
-        self.current_diff = None;
-        self.files.close();
-        self.show_notes = true;
-        self.beside = false;
-        self.request(
-            |app| notes::notes_list(app.state()),
-            |this, notes, _| this.notes = notes,
-            cx,
-        );
-        cx.notify();
-    }
-
-    fn select_note(&mut self, id: String, cx: &mut Context<Self>) {
-        let Some(note) = self.notes.iter().find(|note| note.id == id) else {
-            return;
-        };
-        self.note_drafts
-            .entry(id.clone())
-            .or_insert_with(|| NoteDraft {
-                title: cx.new(|cx| Input::new(note.title.clone(), cx)),
-                body: cx.new(|cx| Input::new(note.body.clone(), cx)),
-            });
-        self.selected_note = Some(id);
-        self.note_menu = None;
-        cx.notify();
-    }
-
-    fn new_note(&mut self, cx: &mut Context<Self>) {
-        let update = NoteUpsert {
-            id: uuid::Uuid::new_v4().to_string(),
-            title: "Untitled".into(),
-            body: String::new(),
-            tags: Vec::new(),
-            source_session_id: None,
-            source_cwd: Some(self.project.clone()),
-        };
-        self.request(
-            move |app| notes::notes_upsert(app.state(), update),
-            |this, note, cx| {
-                let id = note.id.clone();
-                this.notes.insert(0, note);
-                this.select_note(id, cx);
-            },
-            cx,
-        );
-    }
-
-    fn save_note(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = &self.selected_note else {
-            return;
-        };
-        let Some(note) = self.notes.iter().find(|note| &note.id == id) else {
-            return;
-        };
-        let Some(draft) = self.note_drafts.get(id) else {
-            return;
-        };
-        let update = NoteUpsert {
-            id: id.clone(),
-            title: draft.title.read(cx).text().to_owned(),
-            body: draft.body.read(cx).text().to_owned(),
-            tags: note.tags.clone(),
-            source_session_id: note.source_session_id.clone(),
-            source_cwd: note.source_cwd.clone(),
-        };
-        self.request(
-            move |app| notes::notes_upsert(app.state(), update),
-            |this, note, _| {
-                if let Some(row) = this.notes.iter_mut().find(|row| row.id == note.id) {
-                    *row = note;
-                }
-            },
-            cx,
-        );
-    }
-
-    fn notes_view(&self, cx: &mut Context<Self>) -> Div {
-        let active = self
-            .selected_note
-            .as_ref()
-            .and_then(|id| self.notes.iter().find(|note| note.id == *id));
-        let draft = active.and_then(|note| self.note_drafts.get(&note.id));
-        let rows = self.notes.iter().map(|note| {
-            let id = note.id.clone();
-            let select = id.clone();
-            let menu = id.clone();
-            let beside = id.clone();
-            let title = note.title.clone();
-            let preview = note
-                .body
-                .split_whitespace()
-                .take(14)
-                .collect::<Vec<_>>()
-                .join(" ");
-            let selected = active.is_some_and(|active| active.id == id);
-            div()
-                .rounded_md()
-                .when(selected, |row| row.bg(rgb(0x292929)))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .child(
-                            control(format!("note-{id}"))
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().truncate().child(title))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_sm()
-                                        .text_color(rgb(0x9b9b9b))
-                                        .child(preview),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.select_note(select.clone(), cx)
-                                })),
-                        )
-                        .when(self.session.is_some(), |row| {
-                            row.child(control(format!("note-menu-{id}")).child("⋯").on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.note_menu = if this.note_menu.as_ref() == Some(&menu) {
-                                        None
-                                    } else {
-                                        Some(menu.clone())
-                                    };
-                                    cx.notify();
-                                }),
-                            ))
-                        }),
-                )
-                .when(
-                    self.session.is_some() && self.note_menu.as_ref() == Some(&id),
-                    |row| {
-                        row.child(
-                            control(format!("open-beside-{id}"))
-                                .child("Open beside session")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.select_note(beside.clone(), cx);
-                                    this.show_notes = false;
-                                    this.beside = true;
-                                    cx.notify();
-                                })),
-                        )
-                    },
-                )
-        });
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .p_4()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .child(div().text_lg().child("Notes"))
-                    .when(self.show_notes, |header| {
-                        header.child(
-                            control("new-note")
-                                .child("New note")
-                                .on_click(cx.listener(|this, _, _, cx| this.new_note(cx))),
-                        )
-                    })
-                    .when(self.beside, |header| {
-                        header.child(control("close-note-pane").child("Close").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.beside = false;
-                                cx.notify();
-                            }),
-                        ))
-                    }),
-            )
-            .child(
-                div()
-                    .id("note-list")
-                    .overflow_y_scroll()
-                    .max_h(px(210.))
-                    .children(rows),
-            )
-            .when_some(draft, |pane, draft| {
-                pane.child(
-                    div()
-                        .w_full()
-                        .p_2()
-                        .bg(rgb(0x212121))
-                        .child(draft.title.clone()),
-                )
-                .child(
-                    div()
-                        .id("note-body")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .p_2()
-                        .bg(rgb(0x212121))
-                        .child(draft.body.clone()),
-                )
-                .child(
-                    control("save-note")
-                        .child("Save note")
-                        .on_click(cx.listener(|this, _, _, cx| this.save_note(cx))),
-                )
-            })
-    }
-
     fn empty_transcript(&self, cx: &mut Context<Self>) -> Div {
         div()
             .size_full()
@@ -830,6 +604,7 @@ impl Workspace {
 
         let cache = self.rich_text.clone();
         let bubbles = self.settings.general().chat_bubbles;
+        let notes_enabled = self.settings.general().notes_enabled;
         let app = self.backend.clone();
         let workspace = cx.entity().downgrade();
         let cwd = session
@@ -859,7 +634,42 @@ impl Workspace {
                             })
                             .child(rich_text::stored_message(
                                 &cache, &key, block, &cwd, &app, &workspace,
-                            )),
+                            ))
+                            .when(
+                                notes_enabled && index < committed && block["role"] == "assistant",
+                                |row| {
+                                    let content = block["text"].as_str().unwrap_or_default().trim();
+                                    if content.is_empty() {
+                                        return row;
+                                    }
+                                    let session = session.id.clone();
+                                    let text = content.to_owned();
+                                    let target = workspace.clone();
+                                    row.child(
+                                        div()
+                                            .w_full()
+                                            .max_w(px(800.))
+                                            .mx_auto()
+                                            .flex()
+                                            .justify_end()
+                                            .child(
+                                                control(format!("save-note-{key}"))
+                                                    .p_1()
+                                                    .text_xs()
+                                                    .child("Save to Notes")
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = target.update(cx, |view, cx| {
+                                                            view.save_message_as_note(
+                                                                &session,
+                                                                text.clone(),
+                                                                cx,
+                                                            )
+                                                        });
+                                                    }),
+                                            ),
+                                    )
+                                },
+                            ),
                     )
                     .into_any_element();
             }

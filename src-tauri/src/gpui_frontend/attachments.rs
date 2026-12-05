@@ -115,15 +115,83 @@ impl Attachment {
 pub(super) struct Prompt {
     pub(super) text: String,
     pub(super) attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub(super) note: Option<super::notebook::Card>,
+    #[serde(skip)]
+    pub(super) referenced_notes: Vec<super::notebook::Card>,
 }
 
 impl Prompt {
+    pub(super) async fn load_note_mentions(&mut self, app: tauri::AppHandle) {
+        use tauri::Manager;
+        let mut slugs = Vec::new();
+        for word in self.text.split_whitespace() {
+            let Some(mention) = word.strip_prefix("@note/") else {
+                continue;
+            };
+            let end = mention
+                .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
+                .unwrap_or(mention.len());
+            let slug = &mention[..end];
+            if !slug.is_empty() && !slugs.iter().any(|candidate| candidate == slug) {
+                slugs.push(slug.to_owned());
+            }
+            if slugs.len() == 8 {
+                break;
+            }
+        }
+        if slugs.is_empty() {
+            return;
+        }
+        let explicit = self.note.as_ref().map(|note| note.id.clone());
+        let result =
+            tauri::async_runtime::spawn_blocking(move || crate::notes::notes_list(app.state()))
+                .await;
+        let Ok(Ok(notes)) = result else { return };
+        self.referenced_notes = slugs
+            .iter()
+            .filter_map(|slug| {
+                let note = notes
+                    .iter()
+                    .find(|note| &note.slug == slug && explicit.as_ref() != Some(&note.id))?;
+                Some(super::notebook::Card {
+                    id: note.id.clone(),
+                    slug: note.slug.clone(),
+                    title: note.title.clone(),
+                    source_cwd: note.source_cwd.clone(),
+                    body: note.body.clone(),
+                })
+            })
+            .collect();
+    }
+
     pub(super) fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.attachments.is_empty()
+        self.text.is_empty() && self.attachments.is_empty() && self.note.is_none()
+    }
+
+    fn message_text(&self) -> String {
+        let mut text = self.text.clone();
+        let notes = self.note.iter().chain(&self.referenced_notes);
+        if self.note.is_some() || !self.referenced_notes.is_empty() {
+            if text.is_empty() {
+                text = "Use this note.".into();
+            }
+            text.push_str("\n\n---\n");
+            for note in notes {
+                let title = note.title.trim();
+                let title = if title.is_empty() { "Untitled" } else { title };
+                text.push_str(&format!(
+                    "Referenced note {}:\n\n{}\n",
+                    json!(title),
+                    note.body.trim()
+                ));
+            }
+        }
+        text
     }
 
     pub(super) fn codex(&self) -> Vec<Value> {
-        let mut parts = text_parts(&self.text);
+        let mut parts = text_parts(&self.message_text());
         parts.extend(self.attachments.iter().map(|file| {
             if file.is_vision_image() {
                 json!({"type":"localImage","path":file.path})
@@ -135,7 +203,7 @@ impl Prompt {
     }
 
     pub(super) async fn claude(&self) -> Vec<Value> {
-        let mut parts = text_parts(&self.text);
+        let mut parts = text_parts(&self.message_text());
         let mut budget = fs::MAX_ATTACHMENT_EMBED_BYTES;
         for file in &self.attachments {
             let part = if let Some(data) = read_image(file, &mut budget).await {
@@ -149,7 +217,7 @@ impl Prompt {
     }
 
     pub(super) async fn acp(&self) -> Vec<Value> {
-        let mut parts = text_parts(&self.text);
+        let mut parts = text_parts(&self.message_text());
         let mut budget = fs::MAX_ATTACHMENT_EMBED_BYTES;
         for file in &self.attachments {
             let uri = file.uri();
@@ -170,7 +238,7 @@ impl Prompt {
     }
 
     pub(super) fn paths(&self) -> String {
-        let mut text = self.text.clone();
+        let mut text = self.message_text();
         for file in &self.attachments {
             append_path(&mut text, file);
         }
@@ -178,7 +246,7 @@ impl Prompt {
     }
 
     pub(super) async fn pi(&self) -> Value {
-        let mut text = self.text.clone();
+        let mut text = self.message_text();
         let mut images = Vec::new();
         let mut budget = fs::MAX_ATTACHMENT_EMBED_BYTES;
         for file in &self.attachments {
@@ -196,7 +264,7 @@ impl Prompt {
     }
 
     pub(super) fn opencode(&self) -> Vec<Value> {
-        let mut parts = text_parts(&self.text);
+        let mut parts = text_parts(&self.message_text());
         parts.extend(self.attachments.iter().map(|file| {
             if let Some(url) = file.uri() {
                 json!({"type":"file","url":url,"filename":file.name,"mime":file.mime_type})

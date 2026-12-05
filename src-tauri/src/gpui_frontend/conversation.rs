@@ -230,7 +230,12 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let prompt = Prompt { text, attachments };
+        let prompt = Prompt {
+            text,
+            attachments,
+            note: self.draft_notes.get(id).cloned(),
+            referenced_notes: Vec::new(),
+        };
         if prompt.is_empty() {
             return;
         }
@@ -259,6 +264,7 @@ impl Workspace {
             return;
         }
         self.draft_attachments.remove(id);
+        self.draft_notes.remove(id);
         self.composer_options = None;
         composer.update(cx, |input, cx| input.clear(cx));
         self.queue_layout_save(cx);
@@ -297,9 +303,11 @@ impl Workspace {
         if session.blocks.as_array().is_some_and(Vec::is_empty) {
             let title = if prompt.text.is_empty() {
                 prompt
-                    .attachments
-                    .first()
-                    .map_or("Attachment", |file| file.name.as_str())
+                    .note
+                    .as_ref()
+                    .map(|note| note.title.as_str())
+                    .or_else(|| prompt.attachments.first().map(|file| file.name.as_str()))
+                    .unwrap_or("Attachment")
             } else {
                 &prompt.text
             };
@@ -605,6 +613,9 @@ impl Workspace {
             .bg(rgb(0x212121))
             .rounded_md()
             .p_2()
+            .when_some(self.note_chip(&session.id, cx), |composer, note| {
+                composer.child(note)
+            })
             .when(
                 session.harness != "fx"
                     || self
@@ -924,6 +935,10 @@ fn user_message(prompt: &Prompt) -> Value {
     let mut block = json!({"id":uuid::Uuid::new_v4().to_string(),"role":"user","text":prompt.text});
     if !prompt.attachments.is_empty() {
         block["attachments"] = json!(prompt.attachments);
+    }
+    if let Some(note) = &prompt.note {
+        block["noteCard"] =
+            json!({"id":note.id,"slug":note.slug,"title":note.title,"sourceCwd":note.source_cwd});
     }
     block
 }

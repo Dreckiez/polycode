@@ -2,11 +2,12 @@ use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
     ops::Range,
+    path::PathBuf,
     rc::Rc,
 };
 
 use gpui::{
-    div, prelude::*, px, rgb, ClipboardItem, Div, FontStyle, FontWeight, HighlightStyle,
+    div, img, prelude::*, px, rgb, ClipboardItem, Div, FontStyle, FontWeight, HighlightStyle,
     InteractiveText, StrikethroughStyle, StyledText, WeakEntity,
 };
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
@@ -63,6 +64,10 @@ enum Block {
         text: String,
     },
     Table(Vec<Vec<Line>>),
+    Image {
+        alt: String,
+        source: String,
+    },
     Rule,
 }
 
@@ -88,6 +93,7 @@ struct Document {
     link: Option<String>,
     table: Option<Vec<Vec<Line>>>,
     cells: Vec<Line>,
+    image: Option<String>,
 }
 
 impl Document {
@@ -198,6 +204,16 @@ fn parse(markdown: &str) -> Vec<Block> {
                     doc.link = Some(dest_url.into_string());
                 }
             }
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                doc.flush();
+                doc.image = Some(dest_url.into_string());
+            }
+            Event::End(TagEnd::Image) => {
+                if let Some(source) = doc.image.take() {
+                    let alt = std::mem::take(&mut doc.line).text;
+                    doc.blocks.push(Block::Image { alt, source });
+                }
+            }
             Event::End(TagEnd::Heading(_)) => {
                 doc.flush();
                 doc.heading = 0;
@@ -267,7 +283,7 @@ fn line(text: &Line, id: String, app: &AppHandle) -> gpui::AnyElement {
         .into_any_element()
 }
 
-fn markdown(cache: &Cache, key: &str, text: &str, app: &AppHandle) -> Div {
+pub(super) fn markdown(cache: &Cache, key: &str, text: &str, app: &AppHandle) -> Div {
     let document = cache.markdown(key, text);
     div()
         .flex()
@@ -296,6 +312,26 @@ fn markdown(cache: &Cache, key: &str, text: &str, app: &AppHandle) -> Div {
                     })
                     .child(line(text, id, app)),
                 Block::Rule => div().h(px(1.)).bg(rgb(0x343434)).my_1(),
+                Block::Image { alt, source } => {
+                    if source.starts_with("/note-assets/") {
+                        if let Ok(path) =
+                            crate::notes::notes_image_path(app.clone(), source.clone())
+                        {
+                            return div().max_h(px(370.)).w_full().child(
+                                img(PathBuf::from(path))
+                                    .w_full()
+                                    .max_h(px(350.))
+                                    .object_fit(gpui::ObjectFit::Contain),
+                            );
+                        }
+                    }
+                    let label = if alt.is_empty() {
+                        "Image".into()
+                    } else {
+                        alt.clone()
+                    };
+                    div().text_sm().text_color(rgb(0xa1a1a1)).child(label)
+                }
                 Block::Code { language, text } => {
                     let contents = text.clone();
                     div()
@@ -378,6 +414,8 @@ pub(super) fn stored_message(
     let text = block["text"].as_str().unwrap_or_default();
     let role = block["role"].as_str().unwrap_or_default();
     let attachments = block["attachments"].as_array();
+    let note = &block["noteCard"];
+    let note_id = note["id"].as_str();
     if role == "tool" {
         let tool = &block["tool"];
         let title = tool["title"]
@@ -455,7 +493,7 @@ pub(super) fn stored_message(
                 }),
         );
     }
-    if text.is_empty() && attachments.is_none_or(Vec::is_empty) {
+    if text.is_empty() && attachments.is_none_or(Vec::is_empty) && note_id.is_none() {
         return div().h_0();
     }
     let label = match role {
@@ -468,7 +506,21 @@ pub(super) fn stored_message(
         _ => "Session",
     };
     let row = message(cache, key, label, text, app);
-    row.when_some(attachments, |row, attachments| {
+    row.when_some(note_id, |row, id| {
+        let id = id.to_owned();
+        let workspace = workspace.clone();
+        let title = note["title"].as_str().unwrap_or("Note").to_owned();
+        row.child(
+            control(format!("open-stored-note-{key}"))
+                .p_1()
+                .text_xs()
+                .child(title)
+                .on_click(move |_, _, cx| {
+                    let _ = workspace.update(cx, |view, cx| view.jump_to_note(id.clone(), cx));
+                }),
+        )
+    })
+    .when_some(attachments, |row, attachments| {
         row.child(
             div().flex().flex_wrap().gap_1().pt_2().children(
                 attachments

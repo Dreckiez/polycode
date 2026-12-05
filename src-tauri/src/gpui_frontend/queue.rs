@@ -85,6 +85,7 @@ impl Workspace {
             return;
         };
         if !draft.read(cx).text().is_empty()
+            || self.draft_notes.contains_key(session)
             || self
                 .draft_attachments
                 .get(session)
@@ -118,6 +119,9 @@ impl Workspace {
         });
         self.draft_attachments
             .insert(session.to_owned(), queued.prompt.attachments);
+        if let Some(note) = queued.prompt.note {
+            self.draft_notes.insert(session.to_owned(), note);
+        }
         self.queue_layout_save(cx);
         cx.notify();
     }
