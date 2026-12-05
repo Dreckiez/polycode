@@ -29,14 +29,33 @@ struct Token {
     kind: String,
 }
 
-pub(super) fn analyze(
-    path: &str,
-    source: &str,
-    cancelled: Arc<AtomicBool>,
-) -> Result<Vec<Span>, String> {
-    if source.is_empty() || cancelled.load(Ordering::Relaxed) {
-        return Ok(Vec::new());
+#[derive(Deserialize, Default)]
+pub(super) struct SearchResult {
+    pub(super) matches: Vec<SearchMatch>,
+    pub(super) invalid: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct SearchMatch {
+    from: usize,
+    to: usize,
+    pub(super) insert: String,
+}
+
+impl SearchMatch {
+    pub(super) fn range(&self) -> Range<usize> {
+        self.from..self.to
     }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct SearchOptions {
+    pub(super) case: bool,
+    pub(super) word: bool,
+    pub(super) regex: bool,
+}
+
+fn editor_context(source: &str, cancelled: Arc<AtomicBool>) -> Result<(Runtime, Context), String> {
     let runtime = Runtime::new().map_err(|error| error.to_string())?;
     runtime.set_memory_limit(64 * 1024 * 1024);
     runtime.set_max_stack_size(2 * 1024 * 1024);
@@ -46,6 +65,71 @@ pub(super) fn analyze(
         cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline
     })));
     let context = Context::full(&runtime).map_err(|error| error.to_string())?;
+    Ok((runtime, context))
+}
+
+fn byte_offsets(source: &str) -> Option<Vec<usize>> {
+    if source.is_ascii() {
+        return None;
+    }
+    let mut offsets = Vec::with_capacity(source.len() + 1);
+    for (at, value) in source.char_indices() {
+        offsets.extend(std::iter::repeat_n(at, value.len_utf16()));
+    }
+    offsets.push(source.len());
+    Some(offsets)
+}
+
+fn to_byte(offsets: Option<&[usize]>, source_len: usize, units: usize) -> usize {
+    offsets.map_or(units.min(source_len), |offsets| {
+        offsets.get(units).copied().unwrap_or(source_len)
+    })
+}
+
+pub(super) fn search(
+    source: &str,
+    query: &str,
+    replacement: &str,
+    options: SearchOptions,
+    cancelled: Arc<AtomicBool>,
+) -> Result<SearchResult, String> {
+    if query.is_empty() || cancelled.load(Ordering::Relaxed) {
+        return Ok(SearchResult::default());
+    }
+    let (_runtime, context) = editor_context(source, cancelled)?;
+    let raw = context
+        .with(|ctx| -> rquickjs::Result<String> {
+            ctx.eval::<(), _>(include_str!("assets/native-editor.js"))?;
+            let function: Function = ctx.globals().get("monocodeSearch")?;
+            function.call((
+                source,
+                query,
+                replacement,
+                options.case,
+                options.word,
+                options.regex,
+            ))
+        })
+        .map_err(|error| error.to_string())?;
+    let mut result: SearchResult = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    let offsets = byte_offsets(source);
+    for found in &mut result.matches {
+        found.from = to_byte(offsets.as_deref(), source.len(), found.from);
+        found.to = to_byte(offsets.as_deref(), source.len(), found.to);
+    }
+    result.matches.retain(|found| found.from <= found.to);
+    Ok(result)
+}
+
+pub(super) fn analyze(
+    path: &str,
+    source: &str,
+    cancelled: Arc<AtomicBool>,
+) -> Result<Vec<Span>, String> {
+    if source.is_empty() || cancelled.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    let (_runtime, context) = editor_context(source, cancelled)?;
     let json = context
         .with(|ctx| -> rquickjs::Result<String> {
             ctx.eval::<(), _>(include_str!("assets/native-editor.js"))?;
@@ -56,21 +140,8 @@ pub(super) fn analyze(
         })
         .map_err(|error| error.to_string())?;
     let analysis: Analysis = serde_json::from_str(&json).map_err(|error| error.to_string())?;
-    let offsets = if source.is_ascii() {
-        None
-    } else {
-        let mut offsets = Vec::with_capacity(source.len() + 1);
-        for (at, value) in source.char_indices() {
-            offsets.extend(std::iter::repeat_n(at, value.len_utf16()));
-        }
-        offsets.push(source.len());
-        Some(offsets)
-    };
-    let byte = |units: usize| {
-        offsets.as_ref().map_or(units.min(source.len()), |offsets| {
-            offsets.get(units).copied().unwrap_or(source.len())
-        })
-    };
+    let offsets = byte_offsets(source);
+    let byte = |units: usize| to_byte(offsets.as_deref(), source.len(), units);
     let mut spans = Vec::with_capacity(analysis.tokens.len());
     for token in analysis.tokens {
         let bytes = byte(token.from)..byte(token.to);

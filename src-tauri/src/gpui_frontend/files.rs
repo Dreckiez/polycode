@@ -314,6 +314,9 @@ impl Workspace {
     }
 
     pub(super) fn open_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.files.active.as_ref() != Some(&path) {
+            self.editor_search = None;
+        }
         self.show_notes = false;
         self.beside = false;
         self.nav.close_overlays();
@@ -392,7 +395,11 @@ impl Workspace {
                                 };
                                 let input =
                                     cx.new(|cx| Input::new_file(path.clone(), saved.clone(), cx));
-                                cx.observe(&input, |_, _, cx| cx.notify()).detach();
+                                cx.observe(&input, |view, input, cx| {
+                                    view.editor_document_changed(&input, cx);
+                                    cx.notify();
+                                })
+                                .detach();
                                 FileContent::Text {
                                     input,
                                     saved,
@@ -445,6 +452,7 @@ impl Workspace {
         };
         self.files.tabs.remove(index);
         if self.files.active.as_deref() == Some(path) {
+            self.editor_search = None;
             self.files.active = None;
             if let Some(tab) = self
                 .files
@@ -622,6 +630,7 @@ impl Workspace {
                         )
                     }),
             )
+            .when_some(self.editor_find_bar(cx), |pane, find| pane.child(find))
             .child(match &tab.content {
                 FileContent::Image(image) => {
                     div().flex_1().min_h_0().children(image.iter().cloned())
@@ -631,6 +640,7 @@ impl Workspace {
                         .id("file-editor")
                         .size_full()
                         .overflow_scroll()
+                        .track_scroll(input.read(cx).scroll())
                         .px_3()
                         .py_2()
                         .font_family("Consolas")
@@ -659,6 +669,16 @@ impl Workspace {
                             })),
                     ),
             })
+    }
+
+    pub(super) fn active_editor(&self) -> Option<Entity<Input>> {
+        if !self.files.visible {
+            return None;
+        }
+        match &self.files.active()?.content {
+            FileContent::Text { input, .. } => Some(input.clone()),
+            _ => None,
+        }
     }
 }
 

@@ -6,6 +6,7 @@ mod claude;
 mod codex;
 mod conversation;
 mod dock;
+mod editor_search;
 mod files;
 mod input;
 mod navigation;
@@ -106,6 +107,7 @@ struct Workspace {
     show_notes: bool,
     beside: bool,
     files: files::Files,
+    editor_search: Option<editor_search::FindBar>,
     file_focus: bool,
     file_context: Option<String>,
     changes: HashMap<String, crate::fs::GitDiffIndex>,
@@ -153,6 +155,7 @@ impl Workspace {
             show_notes: false,
             beside: false,
             files: files::Files::default(),
+            editor_search: None,
             file_focus: false,
             file_context: None,
             changes: HashMap::new(),
@@ -258,6 +261,7 @@ impl Workspace {
     }
 
     fn open_project(&mut self, project: String, selected: Option<String>, cx: &mut Context<Self>) {
+        self.editor_search = None;
         let known = self
             .nav
             .projects
@@ -341,6 +345,7 @@ impl Workspace {
         self.current_diff = None;
         self.show_notes = false;
         if !keep_editor {
+            self.editor_search = None;
             self.files.close();
         }
         self.focus_pane(&id, cx);
@@ -866,6 +871,22 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &FindFile, window, cx| this.open_file_picker(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &navigation::FindInEditor, window, cx| {
+                    this.open_editor_find(false, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &navigation::ReplaceInEditor, window, cx| {
+                    this.open_editor_find(true, window, cx);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &navigation::FindNext, _, cx| {
+                this.next_editor_match(false, cx)
+            }))
+            .on_action(cx.listener(|this, _: &navigation::FindPrevious, _, cx| {
+                this.next_editor_match(true, cx)
+            }))
             .on_action(cx.listener(|this, _: &SaveFile, _, cx| {
                 if this.files.visible && this.file_focus {
                     this.save_file(cx);
@@ -873,7 +894,11 @@ impl Render for Workspace {
                     this.save_note(cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &Back, _, cx| {
+            .on_action(cx.listener(|this, _: &Back, window, cx| {
+                if this.editor_search.is_some() {
+                    this.close_editor_find(window, cx);
+                    return;
+                }
                 if this.nav.search.is_some()
                     || this.settings_open
                     || this.show_notes
