@@ -21,6 +21,7 @@ pub(super) struct ActiveTurn {
     approvals: Vec<(Value, String)>,
     pub(super) questions: Vec<QuestionForm>,
     pub(super) anchor_pending: bool,
+    interrupted: bool,
 }
 
 struct LiveItem {
@@ -197,17 +198,15 @@ impl Workspace {
         id
     }
 
-    fn send_message(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(session) = self.session_cache.get(id) else {
-            return;
-        };
-        if self.turns.contains_key(id)
-            || self.saving_sessions.contains(id)
-            || self.attachment_tasks.contains_key(id)
-        {
+    pub(super) fn send_message(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.attachment_tasks.contains_key(id) {
             return;
         }
-        let Some(provider) = Provider::parse(&session.harness) else {
+        let Some(provider) = self
+            .session_cache
+            .get(id)
+            .and_then(|session| Provider::parse(&session.harness))
+        else {
             return;
         };
         let Some(composer) = self.drafts.get(id).cloned() else {
@@ -223,6 +222,40 @@ impl Workspace {
         let prompt = Prompt { text, attachments };
         if prompt.is_empty() {
             return;
+        }
+        if self.turns.contains_key(id)
+            || self.saving_sessions.contains(id)
+            || self
+                .queues
+                .get(id)
+                .is_some_and(|queue| !queue.messages.is_empty())
+        {
+            self.queue_message(id, prompt, cx);
+            self.dispatch_queue(id, cx);
+        } else if !self.begin_message(id, &prompt, cx) {
+            return;
+        }
+        self.draft_attachments.remove(id);
+        self.composer_options = None;
+        composer.update(cx, |input, cx| input.clear(cx));
+        self.queue_layout_save(cx);
+    }
+
+    pub(super) fn begin_message(
+        &mut self,
+        id: &str,
+        prompt: &Prompt,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session) = self.session_cache.get(id) else {
+            return false;
+        };
+        let Some(provider) = Provider::parse(&session.harness) else {
+            return false;
+        };
+        if provider == Provider::Fx && !prompt.attachments.is_empty() {
+            self.error = Some("Remove attachments before sending this message with Hermes".into());
+            return false;
         }
         let mut update = session_update(session);
         if session.blocks.as_array().is_some_and(Vec::is_empty) {
@@ -242,17 +275,13 @@ impl Workspace {
                 .take(64)
                 .collect();
         }
-        append_user_message(&mut update, &prompt);
+        append_user_message(&mut update, prompt);
         self.error = None;
-        self.composer_options = None;
-        self.draft_attachments.remove(id);
-        composer.update(cx, |input, cx| input.clear(cx));
-        self.queue_layout_save(cx);
         let (process, events) = provider::start(
             self.backend.clone(),
             provider,
             update.clone(),
-            prompt,
+            prompt.clone(),
             cx.background_executor().clone(),
         );
         let id = id.to_owned();
@@ -265,6 +294,7 @@ impl Workspace {
                 approvals: Vec::new(),
                 questions: Vec::new(),
                 anchor_pending: self.settings.general().anchor_prompt,
+                interrupted: false,
             },
         );
         cx.spawn(async move |view, cx| {
@@ -280,7 +310,21 @@ impl Workspace {
                                         turn.receive(event, cx);
                                     }
                                 }
-                                Err(error) => view.error = Some(error),
+                                Err(error) => {
+                                    if let Some(turn) = view.turns.get_mut(&id) {
+                                        turn.interrupted = true;
+                                        turn.receive(
+                                            provider::Event::Text {
+                                                item: "turn-error".into(),
+                                                role: "status",
+                                                text: error.clone(),
+                                                append: false,
+                                            },
+                                            cx,
+                                        );
+                                    }
+                                    view.error = Some(error);
+                                }
                             }
                         }
                         cx.notify();
@@ -294,12 +338,19 @@ impl Workspace {
         })
         .detach();
         cx.notify();
+        true
     }
 
     fn save_turn(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(mut turn) = self.turns.remove(id) else {
             return;
         };
+        if turn.interrupted {
+            if let Some(queue) = self.queues.get_mut(id) {
+                queue.paused = true;
+            }
+        }
+        self.queue_layout_save(cx);
         if let Some(blocks) = turn.session.blocks.as_array_mut() {
             blocks.extend(turn.output.iter().map(|item| item.block(true)));
         }
@@ -353,8 +404,15 @@ impl Workspace {
                         if view.requested_session.as_deref() == Some(&id) {
                             view.session = view.session_cache.get(&id).cloned();
                         }
+                        view.dispatch_queue(&id, cx);
                     }
-                    Err(error) => view.error = Some(error),
+                    Err(error) => {
+                        if let Some(queue) = view.queues.get_mut(&id) {
+                            queue.paused = true;
+                        }
+                        view.queue_layout_save(cx);
+                        view.error = Some(error);
+                    }
                 }
                 cx.notify();
             });
@@ -384,57 +442,79 @@ impl Workspace {
     }
 
     pub(super) fn composer_view(&self, session: &SessionRecord, cx: &mut Context<Self>) -> Div {
+        let turn = self.turns.get(&session.id);
+        let saving = self.saving_sessions.contains(&session.id);
+        let busy = turn.is_some() || saving;
+        let mut composer = div().flex().flex_col().gap_1();
+        if let Some(turn) = turn {
+            composer = composer.child(self.turn_controls(session, turn, cx));
+        } else if saving {
+            composer = composer.child(div().text_sm().child("Saving conversation…"));
+        }
+        composer = composer.when_some(self.queued_messages(&session.id, cx), |row, queue| {
+            row.child(queue)
+        });
+        composer.child(self.composer_input(session, busy, cx))
+    }
+
+    fn turn_controls(
+        &self,
+        session: &SessionRecord,
+        turn: &ActiveTurn,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let session_id = session.id.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(
+                turn.approvals
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (id, description))| {
+                        let allow_id = id.clone();
+                        let deny_id = id.clone();
+                        let allow_session = session.id.clone();
+                        let deny_session = session.id.clone();
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .bg(rgb(0x403622))
+                            .child(div().flex_1().child(description.clone()))
+                            .child(
+                                control(("approval-allow", index))
+                                    .child("Allow once")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.decide(&allow_session, allow_id.clone(), true, cx);
+                                    })),
+                            )
+                            .child(control(("approval-deny", index)).child("Deny").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.decide(&deny_session, deny_id.clone(), false, cx);
+                                }),
+                            ))
+                    }),
+            )
+            .when_some(turn.questions.first(), |view, form| {
+                view.child(form.render(&session.id, cx))
+            })
+            .child(control("stop-turn").child("Stop").on_click(cx.listener(
+                move |this, _, _, cx| {
+                    if let Some(turn) = this.turns.get_mut(&session_id) {
+                        turn.interrupted = true;
+                        turn.process.stop();
+                        cx.notify();
+                    }
+                },
+            )))
+    }
+
+    fn composer_input(&self, session: &SessionRecord, busy: bool, cx: &mut Context<Self>) -> Div {
         let session_id = session.id.clone();
         let drop_session = session_id.clone();
-        if let Some(turn) = self.turns.get(&session.id) {
-            return div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .children(
-                    turn.approvals
-                        .iter()
-                        .enumerate()
-                        .map(|(index, (id, description))| {
-                            let allow_id = id.clone();
-                            let deny_id = id.clone();
-                            let allow_session = session.id.clone();
-                            let deny_session = session.id.clone();
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .px_2()
-                                .bg(rgb(0x403622))
-                                .child(div().flex_1().child(description.clone()))
-                                .child(
-                                    control(("approval-allow", index))
-                                        .child("Allow once")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.decide(&allow_session, allow_id.clone(), true, cx);
-                                        })),
-                                )
-                                .child(control(("approval-deny", index)).child("Deny").on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.decide(&deny_session, deny_id.clone(), false, cx);
-                                    }),
-                                ))
-                        }),
-                )
-                .when_some(turn.questions.first(), |view, form| {
-                    view.child(form.render(&session.id, cx))
-                })
-                .child(control("stop-turn").child("Stop").on_click(cx.listener(
-                    move |this, _, _, _| {
-                        if let Some(turn) = this.turns.get(&session_id) {
-                            turn.process.stop();
-                        }
-                    },
-                )));
-        }
-        if self.saving_sessions.contains(&session.id) {
-            return div().text_sm().child("Saving conversation…");
-        }
         if Provider::parse(&session.harness).is_none() {
             return div()
                 .text_sm()
@@ -472,18 +552,28 @@ impl Workspace {
                     .p_2()
                     .children(self.drafts.get(&session.id).cloned()),
             )
-            .child(self.composer_toolbar(session, cx).when(
+            .child(self.composer_toolbar(session, busy, cx).when(
                 !self.attachment_tasks.contains_key(&session.id),
                 |row| {
-                    row.child(control("send-message").child("Send").on_click(
-                        cx.listener(move |this, _, _, cx| this.send_message(&session_id, cx)),
-                    ))
+                    let queued = self
+                        .queues
+                        .get(&session.id)
+                        .is_some_and(|queue| !queue.messages.is_empty());
+                    row.child(
+                        control("send-message")
+                            .child(if busy || queued { "Queue" } else { "Send" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.send_message(&session_id, cx)
+                            })),
+                    )
                 },
             ))
-            .child(self.composer_options_view(session, cx))
+            .when(!busy, |row| {
+                row.child(self.composer_options_view(session, cx))
+            })
     }
 
-    fn composer_toolbar(&self, session: &SessionRecord, cx: &mut Context<Self>) -> Div {
+    fn composer_toolbar(&self, session: &SessionRecord, busy: bool, cx: &mut Context<Self>) -> Div {
         let provider_id = session.id.clone();
         let access_id = session.id.clone();
         let model_id = session.id.clone();
@@ -491,7 +581,8 @@ impl Workspace {
         let file_session = session.id.clone();
         let folder_session = file_session.clone();
         let label = provider_name(&session.harness).to_owned();
-        let writable_provider = session.provider_session_id.is_none()
+        let writable_provider = !busy
+            && session.provider_session_id.is_none()
             && session.blocks.as_array().is_some_and(Vec::is_empty);
         div()
             .flex()
@@ -513,25 +604,27 @@ impl Workspace {
             .when(!writable_provider, |row| {
                 row.child(div().text_color(rgb(0xa8a8a8)).child(label))
             })
-            .child(
-                control("composer-model")
-                    .p_1()
-                    .truncate()
-                    .max_w(px(140.))
-                    .child(if session.model.is_empty() {
-                        "Default model".into()
-                    } else {
-                        session.model.clone()
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let input = cx.new(|cx| Input::new(model.clone(), cx));
-                        input.read(cx).focus_handle().focus(window, cx);
-                        this.composer_options =
-                            Some(ComposerOptions::Model(model_id.clone(), input));
-                        cx.notify();
-                    })),
-            )
-            .when(session.harness != "antigravity", |row| {
+            .when(!busy, |row| {
+                row.child(
+                    control("composer-model")
+                        .p_1()
+                        .truncate()
+                        .max_w(px(140.))
+                        .child(if session.model.is_empty() {
+                            "Default model".into()
+                        } else {
+                            session.model.clone()
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let input = cx.new(|cx| Input::new(model.clone(), cx));
+                            input.read(cx).focus_handle().focus(window, cx);
+                            this.composer_options =
+                                Some(ComposerOptions::Model(model_id.clone(), input));
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(!busy && session.harness != "antigravity", |row| {
                 row.child(
                     control("composer-access")
                         .p_1()

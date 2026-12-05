@@ -22,6 +22,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::attachments::Paste;
 
+pub(super) struct Submit;
+
 fn line_height() -> Pixels {
     px(21.)
 }
@@ -415,6 +417,16 @@ impl Input {
         let key = &event.keystroke;
         let shift = key.modifiers.shift;
         let selected = self.selection();
+        if self.composer
+            && key.key == "enter"
+            && !shift
+            && !key.modifiers.alt
+            && self.marked.is_none()
+        {
+            cx.emit(Submit);
+            cx.stop_propagation();
+            return;
+        }
         if !matches!(key.key.as_str(), "up" | "down") {
             self.vertical_x = None;
         }
@@ -569,6 +581,7 @@ impl Input {
 }
 
 impl gpui::EventEmitter<Paste> for Input {}
+impl gpui::EventEmitter<Submit> for Input {}
 
 impl EntityInputHandler for Input {
     fn text_for_range(

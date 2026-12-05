@@ -159,6 +159,7 @@ pub(super) struct SavedLayout {
     blank_sessions: Vec<SessionRecord>,
     drafts: BTreeMap<String, String>,
     draft_attachments: BTreeMap<String, Vec<super::attachments::Attachment>>,
+    queues: BTreeMap<String, super::queue::Queue>,
     sidebar_open: bool,
 }
 
@@ -514,6 +515,17 @@ impl Workspace {
             self.install_draft(id, text, cx);
         }
         self.draft_attachments = layout.draft_attachments.into_iter().collect();
+        self.queues = layout
+            .queues
+            .into_iter()
+            .filter_map(|(id, mut queue)| {
+                if queue.messages.is_empty() {
+                    return None;
+                }
+                queue.paused = true;
+                Some((id, queue))
+            })
+            .collect();
         self.open_project(layout.project, layout.active, cx);
     }
 
@@ -598,6 +610,12 @@ impl Workspace {
                 .iter()
                 .filter(|(_, files)| !files.is_empty())
                 .map(|(id, files)| (id.clone(), files.clone()))
+                .collect(),
+            queues: self
+                .queues
+                .iter()
+                .filter(|(_, queue)| !queue.messages.is_empty())
+                .map(|(id, queue)| (id.clone(), queue.clone()))
                 .collect(),
             sidebar_open: self.nav.sidebar_open,
         }

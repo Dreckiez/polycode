@@ -18,6 +18,7 @@ mod preferences;
 mod profile_login;
 mod provider;
 mod questions;
+mod queue;
 mod rich_text;
 mod settings;
 mod syntax;
@@ -105,6 +106,7 @@ struct Workspace {
     turns: HashMap<String, conversation::ActiveTurn>,
     finished_turns: HashMap<String, (String, String, i64)>,
     saving_sessions: HashSet<String>,
+    queues: HashMap<String, queue::Queue>,
     notes: Vec<Note>,
     selected_note: Option<String>,
     note_drafts: HashMap<String, NoteDraft>,
@@ -157,6 +159,7 @@ impl Workspace {
             turns: HashMap::new(),
             finished_turns: HashMap::new(),
             saving_sessions: HashSet::new(),
+            queues: HashMap::new(),
             notes: Vec::new(),
             selected_note: None,
             note_drafts: HashMap::new(),
@@ -383,6 +386,11 @@ impl Workspace {
         let session = id.clone();
         cx.subscribe(&input, move |view, _, paste: &attachments::Paste, cx| {
             view.add_attachments(session.clone(), paste.clone(), cx);
+        })
+        .detach();
+        let session = id.clone();
+        cx.subscribe(&input, move |view, _, _: &input::Submit, cx| {
+            view.send_message(&session, cx)
         })
         .detach();
         cx.observe(&input, move |view, input, cx| {

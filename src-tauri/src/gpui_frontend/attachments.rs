@@ -111,6 +111,7 @@ impl Attachment {
     }
 }
 
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Prompt {
     pub(super) text: String,
     pub(super) attachments: Vec<Attachment>,
