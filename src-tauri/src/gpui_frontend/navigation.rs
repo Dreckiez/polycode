@@ -177,6 +177,7 @@ pub(super) struct SavedLayout {
     draft_plans: Vec<String>,
     selected_note: Option<String>,
     queues: BTreeMap<String, super::queue::Queue>,
+    recoveries: BTreeMap<String, super::recovery::Recovery>,
     sidebar_open: bool,
 }
 
@@ -190,6 +191,15 @@ struct SavedSurfaces {
 
 impl SavedLayout {
     pub(super) const FILENAME: &'static str = "gpui-workspace.json";
+
+    pub(super) fn prune_saved_recoveries(&mut self, app: &tauri::AppHandle) {
+        self.recoveries.retain(|id, recovery| {
+            !session_store::session_get(app.state(), id.clone())
+                .ok()
+                .flatten()
+                .is_some_and(|record| recovery.already_saved(&record))
+        });
+    }
 }
 
 impl SnapshotFile {
@@ -579,6 +589,7 @@ impl Workspace {
         self.draft_attachments = layout.draft_attachments.into_iter().collect();
         self.draft_notes = layout.draft_notes.into_iter().collect();
         self.draft_plans = layout.draft_plans.into_iter().collect();
+        self.recoveries = layout.recoveries;
         self.notes.selected = layout.selected_note;
         self.queues = layout
             .queues
@@ -620,6 +631,23 @@ impl Workspace {
                 });
             }
         }));
+    }
+
+    pub(super) fn flush_workspace(
+        &mut self,
+        cx: &Context<Self>,
+    ) -> Option<gpui::Task<Result<(), String>>> {
+        if !self.layout_ready {
+            return None;
+        }
+        self.layout_save = None;
+        let revision = self.layout_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let token = self.layout_revision.clone();
+        let backend = self.backend.clone();
+        let layout = self.saved_layout(cx);
+        Some(cx.background_executor().spawn(async move {
+            preferences::save_file(&backend, SavedLayout::FILENAME, &layout, token, revision)
+        }))
     }
 
     fn saved_layout(&self, cx: &Context<Self>) -> SavedLayout {
@@ -670,6 +698,12 @@ impl Workspace {
                 }
             }
         }
+        let mut recoveries = self.recoveries.clone();
+        recoveries.extend(
+            self.turns
+                .iter()
+                .map(|(id, turn)| (id.clone(), turn.recovery_snapshot())),
+        );
         SavedLayout {
             project: self.project.clone(),
             active: self.requested_session.clone(),
@@ -698,6 +732,7 @@ impl Workspace {
             draft_plans: self.draft_plans.iter().cloned().collect(),
             selected_note: self.notes.selected.clone(),
             queues,
+            recoveries,
             sidebar_open: self.nav.sidebar_open,
         }
     }

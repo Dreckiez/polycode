@@ -204,6 +204,7 @@ impl Workspace {
                 this.draft_plans.remove(&id);
                 this.attachment_tasks.remove(&id);
                 this.queues.remove(&id);
+                this.recoveries.remove(&id);
                 this.finished_turns.remove(&id);
                 this.close_pane(&id, cx);
             },

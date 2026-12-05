@@ -1,7 +1,10 @@
 use super::theme::rgb;
 use gpui::{div, prelude::*, px, Context, Div, Entity};
 use serde_json::{json, Value};
-use std::rc::Rc;
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use tauri::Manager;
 
 use super::{
@@ -28,6 +31,8 @@ pub(super) struct ActiveTurn {
     pub(super) steering: Vec<QueuedMessage>,
     planning: bool,
     approved_plan: Option<String>,
+    journal: super::recovery::Recovery,
+    checkpoint_at: Instant,
 }
 
 struct LiveItem {
@@ -48,6 +53,14 @@ pub(super) enum ComposerOptions {
 }
 
 impl ActiveTurn {
+    pub(super) fn recovery_snapshot(&self) -> super::recovery::Recovery {
+        self.journal.capture(
+            &self.session,
+            self.output.iter().map(|item| item.block(true)),
+            false,
+        )
+    }
+
     fn item(&mut self, item: String, role: &'static str) -> &mut LiveItem {
         let found = self
             .output
@@ -330,6 +343,14 @@ impl Workspace {
         prompt: &Prompt,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.recoveries.contains_key(id) {
+            self.error = Some(
+                "Restore or discard the interrupted conversation before sending another prompt."
+                    .into(),
+            );
+            cx.notify();
+            return false;
+        }
         let Some(session) = self.session_cache.get(id) else {
             return false;
         };
@@ -341,6 +362,7 @@ impl Workspace {
             return false;
         }
         let mut update = session_update(session);
+        let journal = super::recovery::Recovery::new(&update);
         if let Some(plan_id) = &prompt.approved_plan {
             let plan = update.blocks.as_array_mut().and_then(|blocks| {
                 blocks.iter_mut().find(|block| {
@@ -403,8 +425,11 @@ impl Workspace {
                 steering: Vec::new(),
                 planning: prompt.planning,
                 approved_plan: prompt.approved_plan.clone(),
+                journal,
+                checkpoint_at: Instant::now(),
             },
         );
+        self.queue_layout_save(cx);
         cx.spawn(async move |view, cx| {
             while let Ok(event) = events.recv().await {
                 if view
@@ -436,6 +461,20 @@ impl Workspace {
                                     }
                                     view.error = Some(error);
                                 }
+                            }
+                        }
+                        if let Some(turn) = view.turns.get_mut(&id) {
+                            let provider_known = turn.session.provider_session_id.is_some()
+                                && turn.journal.update.provider_session_id.is_none();
+                            if provider_known
+                                || turn.checkpoint_at.elapsed() >= Duration::from_secs(8)
+                            {
+                                turn.journal
+                                    .update
+                                    .provider_session_id
+                                    .clone_from(&turn.session.provider_session_id);
+                                turn.checkpoint_at = Instant::now();
+                                view.queue_layout_save(cx);
                             }
                         }
                         cx.notify();
@@ -482,6 +521,11 @@ impl Workspace {
                 }
             }
         }
+        self.recoveries.insert(
+            id.to_owned(),
+            turn.journal
+                .capture(&turn.session, std::iter::empty(), true),
+        );
         self.queue_layout_save(cx);
         self.nav.set_title(id, &turn.session.title);
         if let Some(cached) = self.session_cache.get_mut(id) {
@@ -511,6 +555,7 @@ impl Workspace {
                 view.saving_sessions.remove(&id);
                 match result {
                     Ok((summary, record)) => {
+                        view.recoveries.remove(&id);
                         if view.requested_session.as_deref() != Some(&id) {
                             view.finished_turns.insert(
                                 id.clone(),
@@ -534,6 +579,7 @@ impl Workspace {
                             view.session = view.session_cache.get(&id).cloned();
                         }
                         view.dispatch_queue(&id, cx);
+                        view.queue_layout_save(cx);
                     }
                     Err(error) => {
                         if let Some(queue) = view.queues.get_mut(&id) {

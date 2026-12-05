@@ -23,6 +23,7 @@ mod profile_login;
 mod provider;
 mod questions;
 mod queue;
+mod recovery;
 mod reminder_view;
 mod rich_text;
 mod settings;
@@ -35,7 +36,7 @@ mod updates;
 mod usage;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{atomic::AtomicU64, Arc};
 
@@ -123,6 +124,7 @@ struct Workspace {
     finished_turns: HashMap<String, (String, String, i64)>,
     saving_sessions: HashSet<String>,
     queues: HashMap<String, queue::Queue>,
+    recoveries: BTreeMap<String, recovery::Recovery>,
     notes: notebook::Notebook,
     show_notes: bool,
     beside: bool,
@@ -178,6 +180,7 @@ impl Workspace {
             finished_turns: HashMap::new(),
             saving_sessions: HashSet::new(),
             queues: HashMap::new(),
+            recoveries: BTreeMap::new(),
             notes: notebook::Notebook::default(),
             show_notes: false,
             beside: false,
@@ -202,7 +205,13 @@ impl Workspace {
         let fallback = this.project.clone();
         this.request(
             move |app| {
-                let native = preferences::load_file::<SavedLayout>(&app, SavedLayout::FILENAME);
+                let native = preferences::load_file::<SavedLayout>(&app, SavedLayout::FILENAME)
+                    .map(|layout| {
+                        layout.map(|mut layout| {
+                            layout.prune_saved_recoveries(&app);
+                            layout
+                        })
+                    });
                 let snapshot = if matches!(&native, Ok(Some(_))) {
                     None
                 } else {
@@ -243,6 +252,17 @@ impl Workspace {
         this.load_preferences(cx);
         this.load_accounts(cx);
         this.watch_reminders(cx);
+        cx.on_app_quit(|this, cx| {
+            let save = this.flush_workspace(cx);
+            async move {
+                if let Some(save) = save {
+                    if let Err(error) = save.await {
+                        eprintln!("Could not save the workspace on quit: {error}");
+                    }
+                }
+            }
+        })
+        .detach();
         updates::check(cx);
         this
     }
@@ -924,6 +944,7 @@ impl Render for Workspace {
                         body.child(self.explorer_overlay(cx))
                     })
                     .children(self.reminder_notices(cx))
+                    .children(self.recovery_notices(cx))
                     .child({
                         let center = div()
                             .flex_1()
