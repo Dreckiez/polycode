@@ -119,7 +119,10 @@ pub(super) async fn run(
             .ok_or("Select an OpenCode model using its provider/model ID")?;
         body["model"] = json!({"providerID":provider,"modelID":model});
     }
-    if let Some(variant) = session.model_settings["variant"].as_str() {
+    if let Some(variant) = session.model_settings["variant"]
+        .as_str()
+        .filter(|variant| *variant != "default")
+    {
         body["variant"] = json!(variant);
     }
     let prompt_options = body.clone();

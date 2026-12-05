@@ -7,6 +7,7 @@ use super::{
     attachments::Prompt,
     control,
     input::Input,
+    models::{Choice, Key as ModelKey},
     navigation::provider_name,
     provider::{self, Provider},
     questions::QuestionForm,
@@ -39,6 +40,7 @@ pub(super) enum ComposerOptions {
     Providers(String),
     Access(String),
     Model(String, Entity<Input>),
+    ModelSettings(String),
 }
 
 impl ActiveTurn {
@@ -179,13 +181,14 @@ impl Workspace {
     pub(super) fn create_session(&mut self) -> String {
         let id = uuid::Uuid::new_v4().to_string();
         let provider = self.settings.preferred_provider().id();
+        let model = self.settings.default_model(provider);
         let session = SessionRecord {
             id: id.clone(),
             cwd: self.project.clone(),
             title: format!("New {} session", provider_name(provider)),
             harness: provider.into(),
-            model: String::new(),
-            model_settings: json!({}),
+            model: model.id,
+            model_settings: json!(model.settings),
             runtime_mode: "supervised".into(),
             provider_session_id: None,
             provider_account_id: self
@@ -658,7 +661,10 @@ impl Workspace {
         let provider_id = session.id.clone();
         let access_id = session.id.clone();
         let model_id = session.id.clone();
+        let setting_id = session.id.clone();
         let model = session.model.clone();
+        let model_key = ModelKey::session(session);
+        let setting_key = model_key.clone();
         let file_session = session.id.clone();
         let folder_session = file_session.clone();
         let label = provider_name(&session.harness).to_owned();
@@ -697,11 +703,29 @@ impl Workspace {
                             session.model.clone()
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            let input = cx.new(|cx| Input::new(model.clone(), cx));
+                            let Some(key) = model_key.clone() else { return };
+                            let input = cx.new(|cx| Input::new(String::new(), cx));
+                            cx.observe(&input, |_, _, cx| cx.notify()).detach();
                             input.read(cx).focus_handle().focus(window, cx);
                             this.composer_options =
                                 Some(ComposerOptions::Model(model_id.clone(), input));
+                            this.discover_models(key, false, cx);
                             cx.notify();
+                        })),
+                )
+            })
+            .when(!busy && !model.is_empty(), |row| {
+                row.child(
+                    control("model-settings")
+                        .p_1()
+                        .child("Model settings")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(key) = setting_key.clone() {
+                                this.composer_options =
+                                    Some(ComposerOptions::ModelSettings(setting_id.clone()));
+                                this.discover_models(key, false, cx);
+                                cx.notify();
+                            }
                         })),
                 )
             })
@@ -768,25 +792,45 @@ impl Workspace {
                         }))
                 })),
             Some(ComposerOptions::Model(owner, input)) if owner == &id => {
-                let model = input.clone();
-                div()
-                    .flex()
-                    .items_center()
-                    .child(div().flex_1().p_1().child(input.clone()))
-                    .child(
-                        control("save-model")
-                            .child("Use model")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let name = model
-                                    .read(cx)
-                                    .text()
-                                    .split_whitespace()
-                                    .collect::<Vec<_>>()
-                                    .join(" ");
-                                this.update_session_options(&id, cx, |record| record.model = name);
-                            })),
-                    )
+                let Some(key) = ModelKey::session(session) else {
+                    return div();
+                };
+                self.model_picker(
+                    &key,
+                    input,
+                    &session.model,
+                    move |this, choice: Choice, cx| {
+                        this.update_session_options(&id, cx, |record| {
+                            if record.model != choice.id {
+                                record.model = choice.id;
+                                record.model_settings = json!(choice.settings);
+                            }
+                        });
+                    },
+                    cx,
+                )
             }
+            Some(ComposerOptions::ModelSettings(owner)) if owner == &id => self
+                .model_settings(
+                    session,
+                    move |this, setting, value, cx| {
+                        this.update_session_options(&id, cx, |record| {
+                            record.model_settings[setting] = json!(value)
+                        });
+                        this.composer_options = Some(ComposerOptions::ModelSettings(id.clone()));
+                    },
+                    cx,
+                )
+                .unwrap_or_else(|| {
+                    let loading = ModelKey::session(session)
+                        .and_then(|key| self.model_catalogs.get(&key))
+                        .is_none_or(|state| matches!(state, super::models::Catalog::Loading));
+                    div().p_2().text_xs().child(if loading {
+                        "Loading model settings…"
+                    } else {
+                        "No settings were reported for this model."
+                    })
+                }),
             _ => return div(),
         };
         div()
@@ -812,6 +856,7 @@ impl Workspace {
             .account(&self.project, provider.id())
             .filter(|account| account != "default");
         self.prefer_provider(provider, cx);
+        let default_model = self.settings.default_model(provider.id());
         let title = format!("New {} session", provider_name(provider.id()));
         self.update_session_options(id, cx, |record| {
             if record.provider_session_id.is_none()
@@ -819,8 +864,8 @@ impl Workspace {
             {
                 record.harness = provider.id().into();
                 record.title = title;
-                record.model.clear();
-                record.model_settings = json!({});
+                record.model = default_model.id;
+                record.model_settings = json!(default_model.settings);
                 record.provider_account_id = account;
             }
         });

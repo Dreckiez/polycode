@@ -13,6 +13,7 @@ use tauri::Manager;
 use super::{
     control,
     input::Input,
+    models::{Choice, Key as ModelKey},
     navigation::provider_name,
     preferences::{self, Preferences},
     profile_login,
@@ -44,6 +45,7 @@ pub(super) struct Settings {
     skills: Option<Vec<DiscoveredSkill>>,
     skills_project: Option<String>,
     skills_busy: bool,
+    default_model_picker: Option<(ModelKey, Entity<Input>)>,
 }
 
 struct AccountEditor {
@@ -77,6 +79,18 @@ impl Settings {
     pub(super) fn general(&self) -> &preferences::General {
         &self.preferences.general
     }
+
+    pub(super) fn default_model(&self, provider: &str) -> Choice {
+        self.preferences
+            .default_models
+            .get(provider)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(super) fn favorite_models(&self) -> &[String] {
+        &self.preferences.favorite_models
+    }
     pub(super) fn preferred_provider(&self) -> Provider {
         self.preferences
             .preferred_provider
@@ -109,6 +123,17 @@ impl Settings {
 }
 
 impl Workspace {
+    pub(super) fn toggle_favorite_model(&mut self, model: &str, cx: &mut Context<Self>) {
+        let favorites = &mut self.settings.preferences.favorite_models;
+        if let Some(index) = favorites.iter().position(|saved| saved == model) {
+            favorites.remove(index);
+        } else {
+            favorites.push(model.to_owned());
+        }
+        self.save_preferences(cx);
+        cx.notify();
+    }
+
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.nav.close_overlays();
         self.settings.account_menu = None;
@@ -465,6 +490,7 @@ impl Workspace {
                             .child(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.settings.section = section;
+                                this.settings.default_model_picker = None;
                                 match section {
                                     Section::Archived => this.load_archived(cx),
                                     Section::Skills => this.load_skills(cx),
@@ -502,6 +528,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_3()
+            .child(self.default_models_view(cx))
             .child(div().text_lg().child("Accounts"));
         let Some(providers) = &self.settings.profiles else {
             return view.child("Detecting installed CLIs…");
@@ -673,6 +700,93 @@ impl Workspace {
                     },
                 )
         }))
+    }
+
+    fn default_models_view(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_lg().child("Default models"))
+            .children(self.settings.available().map(|provider| {
+                let choice = self.settings.default_model(provider.id());
+                let picker = self
+                    .settings
+                    .default_model_picker
+                    .as_ref()
+                    .filter(|(key, _)| key.provider == provider);
+                div()
+                    .flex()
+                    .flex_col()
+                    .border_b_1()
+                    .border_color(rgb(0x303030))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .py_1()
+                            .child(div().flex_1().child(provider_name(provider.id())))
+                            .child(
+                                control(format!("choose-default-{}", provider.id()))
+                                    .p_1()
+                                    .truncate()
+                                    .text_xs()
+                                    .max_w(px(230.))
+                                    .child(if choice.id.is_empty() {
+                                        "CLI default".into()
+                                    } else {
+                                        choice.id.clone()
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if this
+                                            .settings
+                                            .default_model_picker
+                                            .as_ref()
+                                            .is_some_and(|(key, _)| key.provider == provider)
+                                        {
+                                            this.settings.default_model_picker = None;
+                                        } else {
+                                            let key = ModelKey::new(
+                                                provider,
+                                                this.settings.account(&this.project, provider.id()),
+                                            );
+                                            let query = cx.new(|cx| Input::new(String::new(), cx));
+                                            cx.observe(&query, |_, _, cx| cx.notify()).detach();
+                                            query.read(cx).focus_handle().focus(window, cx);
+                                            this.settings.default_model_picker =
+                                                Some((key.clone(), query));
+                                            this.discover_models(key, false, cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when_some(picker, |row, (key, input)| {
+                        row.child(self.model_picker(
+                            key,
+                            input,
+                            &choice.id,
+                            move |this, model, cx| {
+                                if model.id.is_empty() {
+                                    this.settings
+                                        .preferences
+                                        .default_models
+                                        .remove(provider.id());
+                                } else {
+                                    this.settings
+                                        .preferences
+                                        .default_models
+                                        .insert(provider.id().into(), model);
+                                }
+                                this.settings.default_model_picker = None;
+                                this.save_preferences(cx);
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                    })
+            }))
     }
 
     pub(super) fn toggle_account_menu(&mut self, provider: Provider, cx: &mut Context<Self>) {

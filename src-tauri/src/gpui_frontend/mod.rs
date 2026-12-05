@@ -10,6 +10,7 @@ mod dock;
 mod editor_search;
 mod files;
 mod input;
+mod models;
 mod navigation;
 mod opencode;
 mod panes;
@@ -121,6 +122,7 @@ struct Workspace {
     current_diff: Option<changes::Diff>,
     settings_open: bool,
     settings: settings::Settings,
+    model_catalogs: HashMap<models::Key, models::Catalog>,
     terminal: dock::Dock,
     updates: Vec<String>,
     error: Option<String>,
@@ -174,6 +176,7 @@ impl Workspace {
             current_diff: None,
             settings_open: false,
             settings: settings::Settings::default(),
+            model_catalogs: HashMap::new(),
             terminal: dock::Dock::default(),
             updates: Vec::new(),
             error: None,
