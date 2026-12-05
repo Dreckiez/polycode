@@ -4,18 +4,18 @@ use gpui::{
     canvas, div, prelude::*, px, rgb, Context, CursorStyle, Div, MouseButton, MouseDownEvent,
     MouseMoveEvent, Pixels,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::Workspace;
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Direction {
     Right,
     Down,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub(super) enum Pane {
     Leaf {
@@ -301,6 +301,7 @@ impl Workspace {
         };
         if event.pressed_button != Some(MouseButton::Left) {
             self.sash_drag = None;
+            self.queue_layout_save(cx);
             return;
         }
         let Some(layout) = self

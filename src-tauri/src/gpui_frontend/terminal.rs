@@ -66,11 +66,16 @@ pub(super) struct Terminal {
     term: Term<TerminalOutput>,
     urls: Option<RegexSearch>,
     error: Option<String>,
+    title: Option<String>,
 }
 
 impl Terminal {
     pub(super) fn focus(&self) -> FocusHandle {
         self.focus.clone()
+    }
+
+    pub(super) fn title(&self) -> Option<&str> {
+        self.title.as_deref()
     }
 
     pub(super) fn new(app: AppHandle, cwd: String, cx: &mut Context<Self>) -> Self {
@@ -144,10 +149,21 @@ impl Terminal {
         .detach();
         cx.spawn(async move |this, cx| {
             while let Ok(event) = term_events.recv().await {
-                let Event::PtyWrite(text) = event else {
-                    continue;
-                };
-                if this.update(cx, |this, cx| this.write(text, cx)).is_err() {
+                if this
+                    .update(cx, |this, cx| match event {
+                        Event::PtyWrite(text) => this.write(text, cx),
+                        Event::Title(title) => {
+                            this.title = Some(title);
+                            cx.notify();
+                        }
+                        Event::ResetTitle => {
+                            this.title = None;
+                            cx.notify();
+                        }
+                        _ => {}
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -163,6 +179,7 @@ impl Terminal {
             term: terminal,
             urls: RegexSearch::new(r#"https?://[^\s"'<>]+"#).ok(),
             error: None,
+            title: None,
         }
     }
 

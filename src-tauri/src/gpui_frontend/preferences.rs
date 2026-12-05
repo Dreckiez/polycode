@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -87,17 +87,26 @@ fn project_key(project: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn path(app: &AppHandle) -> Result<PathBuf, String> {
+fn path(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
     app.path()
         .app_data_dir()
-        .map(|path| path.join("gpui-preferences.json"))
+        .map(|path| path.join(name))
         .map_err(|error| error.to_string())
 }
 
 pub(super) fn load(app: &AppHandle) -> Result<Preferences, String> {
-    match std::fs::read(path(app)?) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Preferences::default()),
+    Ok(load_file(app, "gpui-preferences.json")?.unwrap_or_default())
+}
+
+pub(super) fn load_file<T: DeserializeOwned>(
+    app: &AppHandle,
+    name: &str,
+) -> Result<Option<T>, String> {
+    match std::fs::read(path(app, name)?) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.to_string()),
     }
 }
@@ -108,6 +117,16 @@ pub(super) fn save(
     requested: Arc<AtomicU64>,
     revision: u64,
 ) -> Result<(), String> {
+    save_file(app, "gpui-preferences.json", &settings, requested, revision)
+}
+
+pub(super) fn save_file<T: Serialize>(
+    app: &AppHandle,
+    name: &str,
+    settings: &T,
+    requested: Arc<AtomicU64>,
+    revision: u64,
+) -> Result<(), String> {
     static WRITE: Mutex<()> = Mutex::new(());
     let _write = WRITE
         .lock()
@@ -115,7 +134,7 @@ pub(super) fn save(
     if requested.load(Ordering::Acquire) != revision {
         return Ok(());
     }
-    let path = path(app)?;
+    let path = path(app, name)?;
     let directory = path.parent().ok_or("Settings directory is missing")?;
     std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
     let content = serde_json::to_string_pretty(&settings).map_err(|error| error.to_string())?;

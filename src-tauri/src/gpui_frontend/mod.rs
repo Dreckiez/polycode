@@ -5,6 +5,7 @@ mod changes;
 mod claude;
 mod codex;
 mod conversation;
+mod dock;
 mod files;
 mod input;
 mod navigation;
@@ -23,11 +24,12 @@ mod updates;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::{atomic::AtomicU64, Arc};
 
 use gpui::{
     div, list, prelude::*, px, rgb, size, App, Application, Bounds, Context, Div, ElementId,
     Entity, FocusHandle, FollowMode, ListAlignment, ListState, MouseButton, PathPromptOptions,
-    Role, Stateful, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    Role, Stateful, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use tauri::{AppHandle, Manager};
 
@@ -36,8 +38,7 @@ use crate::{
     session_store::{self, SessionRecord, SessionSummary},
 };
 use input::Input;
-use navigation::Navigation;
-use terminal::Terminal;
+use navigation::{Navigation, SavedLayout, Sidebar};
 
 pub(crate) fn run() -> Result<(), String> {
     let platform = gpui_windows::WindowsPlatform::new(false).map_err(|error| error.to_string())?;
@@ -91,6 +92,9 @@ struct Workspace {
     loading_sessions: HashSet<String>,
     missing_sessions: HashSet<String>,
     sash_drag: Option<panes::SashDrag>,
+    layout_ready: bool,
+    layout_save: Option<Task<()>>,
+    layout_revision: Arc<AtomicU64>,
     rich_text: rich_text::Cache,
     drafts: HashMap<String, Entity<Input>>,
     turns: HashMap<String, conversation::ActiveTurn>,
@@ -108,8 +112,7 @@ struct Workspace {
     current_diff: Option<changes::Diff>,
     settings_open: bool,
     settings: settings::Settings,
-    terminal: Option<Entity<Terminal>>,
-    terminal_open: bool,
+    terminal: dock::Dock,
     updates: Vec<String>,
     error: Option<String>,
 }
@@ -136,6 +139,9 @@ impl Workspace {
             loading_sessions: HashSet::new(),
             missing_sessions: HashSet::new(),
             sash_drag: None,
+            layout_ready: false,
+            layout_save: None,
+            layout_revision: Arc::new(AtomicU64::new(0)),
             rich_text: rich_text::Cache::default(),
             drafts: HashMap::new(),
             turns: HashMap::new(),
@@ -153,28 +159,48 @@ impl Workspace {
             current_diff: None,
             settings_open: false,
             settings: settings::Settings::default(),
-            terminal: None,
-            terminal_open: false,
+            terminal: dock::Dock::default(),
             updates: Vec::new(),
             error: None,
         };
         let fallback = this.project.clone();
         this.request(
             move |app| {
-                let snapshot = session_store::workspace_get_snapshot(app.state())?;
+                let native = preferences::load_file::<SavedLayout>(&app, SavedLayout::FILENAME);
+                let snapshot = if matches!(&native, Ok(Some(_))) {
+                    None
+                } else {
+                    session_store::workspace_get_snapshot(app.state())?
+                };
                 let project = snapshot
                     .as_ref()
                     .and_then(|snapshot| snapshot["projectCwd"].as_str())
                     .filter(|project| *project != "~" && !project.trim().is_empty())
                     .map(str::to_owned)
                     .unwrap_or(fallback);
-                Ok((project, snapshot))
+                Ok((project, snapshot, native))
             },
-            |this, (project, snapshot), cx| {
+            |this, (project, snapshot, native), cx| {
                 if this.nav.projects.is_empty() {
-                    let selected = snapshot.and_then(|snapshot| this.nav.restore(&snapshot));
-                    this.open_project(project, selected, cx);
+                    match native {
+                        Ok(Some(layout)) => this.apply_layout(layout, cx),
+                        Ok(None) => {
+                            let selected =
+                                snapshot.and_then(|snapshot| this.nav.restore(&snapshot));
+                            this.open_project(project, selected, cx);
+                        }
+                        Err(error) => {
+                            let selected =
+                                snapshot.and_then(|snapshot| this.nav.restore(&snapshot));
+                            this.open_project(project, selected, cx);
+                            this.error = Some(format!(
+                                "Could not read the native workspace layout. {error}"
+                            ));
+                            return;
+                        }
+                    }
                 }
+                this.layout_ready = true;
             },
             cx,
         );
@@ -232,26 +258,44 @@ impl Workspace {
     }
 
     fn open_project(&mut self, project: String, selected: Option<String>, cx: &mut Context<Self>) {
+        let known = self
+            .nav
+            .projects
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(&project));
         if self.project != project {
             self.nav
                 .remember_active(&self.project, self.requested_session.as_deref());
-            self.switch_project_surfaces(&project, cx);
+            self.switch_project_surfaces(&project);
+        } else {
+            self.restore_current_surfaces(&project);
         }
         self.nav.remember_project(&project);
         self.nav.close_overlays();
         self.settings_open = false;
+        self.show_notes = false;
+        self.beside = false;
+        self.file_focus = self.files.visible;
         let selected = selected.or_else(|| self.nav.last_session(&project));
+        let auto_open = !known && !self.files.visible;
         self.project = project.clone();
         self.session = None;
         self.requested_session = None;
         self.sessions.clear();
+        self.ensure_terminal(cx);
+        match self.nav.sidebar {
+            Sidebar::Files => self.ensure_directory(cx),
+            Sidebar::Changes => self.load_changes(project.clone(), cx),
+            Sidebar::Sessions => {}
+        }
+        self.load_active_file(cx);
         self.request(
             move |app| {
                 let sessions =
                     session_store::session_list_by_project(app.state(), project.clone())?;
                 Ok((project, sessions))
             },
-            |this, (project, sessions), cx| {
+            move |this, (project, sessions), cx| {
                 if this.project != project {
                     return;
                 }
@@ -266,28 +310,26 @@ impl Workspace {
                             || this.sessions.iter().any(|session| &session.id == id)
                     })
                     .or_else(|| this.nav.first_session(&project))
-                    .or_else(|| this.sessions.first().map(|session| session.id.clone()));
+                    .or_else(|| {
+                        auto_open
+                            .then(|| this.sessions.first().map(|session| session.id.clone()))
+                            .flatten()
+                    });
                 if let Some(selected) = selected.filter(|_| this.requested_session.is_none()) {
-                    this.open_session(selected, cx);
+                    this.open_session_in_project(selected, true, cx);
                 }
+                this.queue_layout_save(cx);
             },
             cx,
         );
         cx.notify();
     }
 
-    fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.terminal_open = !self.terminal_open;
-        if self.terminal_open {
-            let terminal = self.terminal.get_or_insert_with(|| {
-                cx.new(|cx| Terminal::new(self.backend.clone(), self.project.clone(), cx))
-            });
-            terminal.read(cx).focus().focus(window, cx);
-        }
-        cx.notify();
+    fn open_session(&mut self, id: String, cx: &mut Context<Self>) {
+        self.open_session_in_project(id, false, cx);
     }
 
-    fn open_session(&mut self, id: String, cx: &mut Context<Self>) {
+    fn open_session_in_project(&mut self, id: String, keep_editor: bool, cx: &mut Context<Self>) {
         let title = self
             .sessions
             .iter()
@@ -298,8 +340,11 @@ impl Workspace {
         self.settings_open = false;
         self.current_diff = None;
         self.show_notes = false;
-        self.files.close();
+        if !keep_editor {
+            self.files.close();
+        }
         self.focus_pane(&id, cx);
+        self.file_focus = keep_editor && self.files.visible;
         let mut ids = Vec::new();
         if let Some(layout) = self.nav.layout(&id) {
             layout.leaves(&mut ids);
@@ -311,10 +356,25 @@ impl Workspace {
     }
 
     fn pane_input(&mut self, id: &str, cx: &mut Context<Self>) -> Entity<Input> {
-        self.drafts
-            .entry(id.to_owned())
-            .or_insert_with(|| cx.new(|cx| Input::new(String::new(), cx)))
-            .clone()
+        if let Some(input) = self.drafts.get(id) {
+            return input.clone();
+        }
+        self.install_draft(id.to_owned(), String::new(), cx)
+    }
+
+    fn install_draft(&mut self, id: String, text: String, cx: &mut Context<Self>) -> Entity<Input> {
+        let mut previous = text.clone();
+        let input = cx.new(|cx| Input::new(text, cx));
+        cx.observe(&input, move |view, input, cx| {
+            let text = input.read(cx).text();
+            if text != previous {
+                previous = text.to_owned();
+                view.queue_layout_save(cx);
+            }
+        })
+        .detach();
+        self.drafts.insert(id, input.clone());
+        input
     }
 
     fn focus_pane(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -326,6 +386,7 @@ impl Workspace {
         self.requested_session = Some(id.to_owned());
         self.session = self.session_cache.get(id).cloned();
         self.composer = self.pane_input(id, cx);
+        self.queue_layout_save(cx);
         cx.notify();
     }
 
@@ -761,11 +822,20 @@ impl Render for Workspace {
             .text_color(rgb(0xebebeb))
             .flex()
             .on_mouse_move(
-                cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| this.move_sash(event, cx)),
+                cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
+                    this.move_sash(event, cx);
+                    this.move_dock_sash(event, window, cx);
+                }),
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.sash_drag = None),
+                cx.listener(|this, _, _, cx| {
+                    let sash = this.sash_drag.take().is_some();
+                    let dock = this.terminal.finish_resize();
+                    if sash || dock {
+                        this.queue_layout_save(cx);
+                    }
+                }),
             )
             .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
                 this.split_session(None, panes::Direction::Right, cx);
@@ -784,6 +854,7 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.nav.sidebar_open = !this.nav.sidebar_open;
+                this.queue_layout_save(cx);
                 cx.notify();
             }))
             .on_action(
@@ -866,8 +937,8 @@ impl Render for Workspace {
                     .when(self.file_context.is_some(), |body| {
                         body.child(self.file_context_menu(cx))
                     })
-                    .child(
-                        div()
+                    .child({
+                        let center = div()
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
@@ -928,44 +999,9 @@ impl Render for Workspace {
                                             .child(self.notes_view(cx)),
                                     )
                                 },
-                            ),
-                    )
-                    .when_some(
-                        self.terminal.as_ref().filter(|_| self.terminal_open),
-                        |body, terminal| {
-                            body.child(
-                                div()
-                                    .h(px(257.))
-                                    .w_full()
-                                    .min_h_0()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .flex_col()
-                                    .border_t_1()
-                                    .border_color(rgb(0x303030))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .h(px(28.))
-                                            .px_2()
-                                            .border_b_1()
-                                            .border_color(rgb(0x303030))
-                                            .child(
-                                                div().flex_1().text_size(px(11.)).child("Terminal"),
-                                            )
-                                            .child(
-                                                control("hide-terminal").p_1().child("×").on_click(
-                                                    cx.listener(|this, _, window, cx| {
-                                                        this.toggle_terminal(window, cx)
-                                                    }),
-                                                ),
-                                            ),
-                                    )
-                                    .child(div().flex_1().min_h_0().child(terminal.clone())),
-                            )
-                        },
-                    )
+                            );
+                        self.layout_with_dock(center, cx)
+                    })
                     .children(self.account_menu(cx))
                     .child(self.footer(cx)),
             )

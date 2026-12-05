@@ -7,6 +7,7 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, PromptLevel, RenderImage,
     ScrollWheelEvent, Size, Window,
 };
+use serde::{Deserialize, Serialize};
 
 use super::{control, input::Input, navigation::project_name, Workspace};
 use crate::fs::{self, DirEntry};
@@ -28,6 +29,7 @@ struct FileTab {
 }
 
 enum FileContent {
+    Unloaded,
     Loading,
     Error(String),
     Image(Option<Entity<Image>>),
@@ -39,6 +41,15 @@ enum FileContent {
     },
 }
 
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct EditorState {
+    pub(super) paths: Vec<String>,
+    pub(super) active: Option<String>,
+    pub(super) visible: bool,
+    pub(super) expanded: Vec<String>,
+}
+
 impl FileTab {
     fn dirty(&self, cx: &gpui::App) -> bool {
         matches!(&self.content, FileContent::Text { input, saved, .. } if input.read(cx).text() != saved)
@@ -46,6 +57,41 @@ impl FileTab {
 }
 
 impl Files {
+    pub(super) fn state(&self) -> EditorState {
+        let mut expanded: Vec<_> = self.expanded.iter().cloned().collect();
+        expanded.sort();
+        EditorState {
+            paths: self.tabs.iter().map(|tab| tab.path.clone()).collect(),
+            active: self.active.clone(),
+            visible: self.visible,
+            expanded,
+        }
+    }
+
+    pub(super) fn restore(state: EditorState) -> Self {
+        let mut seen = HashSet::new();
+        let tabs: Vec<_> = state
+            .paths
+            .into_iter()
+            .filter(|path| !path.trim().is_empty() && seen.insert(path.clone()))
+            .map(|path| FileTab {
+                path,
+                content: FileContent::Unloaded,
+            })
+            .collect();
+        let active = state
+            .active
+            .filter(|path| seen.contains(path))
+            .or_else(|| tabs.first().map(|tab| tab.path.clone()));
+        let visible = active.is_some() && state.visible;
+        Self {
+            tabs,
+            active,
+            visible,
+            expanded: state.expanded.into_iter().collect(),
+            ..Self::default()
+        }
+    }
     pub(super) fn close(&mut self) {
         self.visible = false;
         for tab in &mut self.tabs {
@@ -66,6 +112,9 @@ impl Workspace {
         if self.files.root.as_ref() != Some(&self.project) {
             self.files.root = Some(self.project.clone());
             self.load_folder(self.project.clone(), cx);
+            for path in self.files.expanded.iter().cloned().collect::<Vec<_>>() {
+                self.load_folder(path, cx);
+            }
         }
     }
 
@@ -92,6 +141,7 @@ impl Workspace {
                 self.load_folder(path, cx);
             }
         }
+        self.queue_layout_save(cx);
         cx.notify();
     }
 
@@ -272,6 +322,19 @@ impl Workspace {
         self.files.visible = true;
         self.file_focus = true;
         self.files.active = Some(path.clone());
+        self.queue_layout_save(cx);
+        self.load_open_file(path, cx);
+    }
+
+    pub(super) fn load_active_file(&mut self, cx: &mut Context<Self>) {
+        if self.files.visible {
+            if let Some(path) = self.files.active.clone() {
+                self.load_open_file(path, cx);
+            }
+        }
+    }
+
+    fn load_open_file(&mut self, path: String, cx: &mut Context<Self>) {
         for tab in self.files.tabs.iter_mut().filter(|tab| tab.path != path) {
             if let FileContent::Image(image) = &mut tab.content {
                 *image = None;
@@ -284,8 +347,16 @@ impl Workspace {
                     *image = Some(cx.new(|cx| Image::new(PathBuf::from(&path), cx)));
                 }
             }
-            cx.notify();
-            return;
+            if !matches!(current.content, FileContent::Unloaded) {
+                cx.notify();
+                return;
+            }
+            current.content = FileContent::Loading;
+        } else {
+            self.files.tabs.push(FileTab {
+                path: path.clone(),
+                content: FileContent::Loading,
+            });
         }
         let extension = Path::new(&path).extension().and_then(|ext| ext.to_str());
         if extension.is_some_and(|ext| {
@@ -295,17 +366,12 @@ impl Workspace {
             )
         }) {
             let image = cx.new(|cx| Image::new(PathBuf::from(&path), cx));
-            self.files.tabs.push(FileTab {
-                path,
-                content: FileContent::Image(Some(image)),
-            });
+            if let Some(tab) = self.files.tabs.iter_mut().find(|tab| tab.path == path) {
+                tab.content = FileContent::Image(Some(image));
+            }
             cx.notify();
             return;
         }
-        self.files.tabs.push(FileTab {
-            path: path.clone(),
-            content: FileContent::Loading,
-        });
         let project = self.project.clone();
         self.request(
             move |_| {
@@ -391,6 +457,7 @@ impl Workspace {
                 self.files.close();
             }
         }
+        self.queue_layout_save(cx);
         cx.notify();
     }
 
@@ -569,7 +636,7 @@ impl Workspace {
                         .font_family("Consolas")
                         .child(input.clone()),
                 ),
-                FileContent::Loading => {
+                FileContent::Unloaded | FileContent::Loading => {
                     div().p_4().text_color(rgb(0x999999)).child("Loading file…")
                 }
                 FileContent::Error(error) => div()

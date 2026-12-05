@@ -1,20 +1,27 @@
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
+    sync::atomic::Ordering,
+    time::Duration,
+};
 
 use gpui::{actions, div, prelude::*, px, rgb, App, Context, Div, Entity, KeyBinding, Window};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::Manager;
 
 use super::{
     control,
-    files::Files,
+    dock::{self, Dock},
+    files::{EditorState, Files},
     input::Input,
     panes::{Direction, Pane},
-    terminal::Terminal,
-    Workspace,
+    preferences, Workspace,
 };
 use crate::fs::{self, ProjectFile};
-use crate::session_store::{self, SessionSearchHit, SessionSearchOptions, SessionSummary};
+use crate::session_store::{
+    self, SessionRecord, SessionSearchHit, SessionSearchOptions, SessionSummary,
+};
 
 actions!(
     polycode,
@@ -47,7 +54,8 @@ pub(super) fn bind_keys(cx: &mut App) {
     ]);
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub(super) enum Sidebar {
     #[default]
     Sessions,
@@ -55,6 +63,7 @@ pub(super) enum Sidebar {
     Changes,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
 struct OpenTab {
     project: String,
     id: String,
@@ -71,6 +80,10 @@ struct Snapshot {
     sessions: Vec<SnapshotSession>,
     #[serde(default)]
     active_tab_id: String,
+    #[serde(default)]
+    project_terminals: Vec<SnapshotDock>,
+    #[serde(default)]
+    project_return_targets: Vec<SnapshotProjectTarget>,
 }
 
 #[derive(Deserialize)]
@@ -79,6 +92,90 @@ struct SnapshotTab {
     id: String,
     focused_id: String,
     layout: Option<Pane>,
+    #[serde(default)]
+    editor_panes: Vec<SnapshotEditor>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotProjectTarget {
+    project_path: String,
+    tab_id: Option<String>,
+    pane_id: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct SnapshotEditor {
+    id: String,
+    files: Vec<SnapshotFile>,
+    active_file_id: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SnapshotFile {
+    id: String,
+    path: String,
+    cwd: String,
+    terminal: bool,
+    review: bool,
+    changes: bool,
+    plan: Option<Value>,
+    commit: Option<Value>,
+    #[serde(rename = "sessionChanges")]
+    session_changes: Option<Value>,
+    #[serde(rename = "releaseNotes")]
+    release_notes: Option<Value>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct SnapshotDock {
+    project_path: String,
+    pane: SnapshotEditor,
+    side: dock::Side,
+    size: Option<f32>,
+    open: bool,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct SavedLayout {
+    project: String,
+    active: Option<String>,
+    tabs: Vec<OpenTab>,
+    projects: Vec<String>,
+    project_sessions: BTreeMap<String, String>,
+    surfaces: BTreeMap<String, SavedSurfaces>,
+    blank_sessions: Vec<SessionRecord>,
+    drafts: BTreeMap<String, String>,
+    sidebar_open: bool,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+struct SavedSurfaces {
+    editor: EditorState,
+    terminal: dock::State,
+    sidebar: Sidebar,
+}
+
+impl SavedLayout {
+    pub(super) const FILENAME: &'static str = "gpui-workspace.json";
+}
+
+impl SnapshotFile {
+    fn plain(&self) -> bool {
+        !self.path.is_empty()
+            && !self.terminal
+            && !self.review
+            && !self.changes
+            && self.plan.is_none()
+            && self.commit.is_none()
+            && self.session_changes.is_none()
+            && self.release_notes.is_none()
+    }
 }
 
 #[derive(Deserialize)]
@@ -91,8 +188,7 @@ struct SnapshotSession {
 #[derive(Default)]
 pub(super) struct ProjectSurfaces {
     files: Files,
-    terminal: Option<Entity<Terminal>>,
-    terminal_open: bool,
+    terminal: Dock,
     sidebar: Sidebar,
 }
 
@@ -107,6 +203,7 @@ pub(super) struct Navigation {
     session_menu: Option<String>,
     pub(super) projects_state: HashMap<String, ProjectSurfaces>,
     pub(super) search: Option<SearchView>,
+    saved_surfaces: BTreeMap<String, SavedSurfaces>,
 }
 
 pub(super) struct SearchView {
@@ -130,6 +227,7 @@ impl Navigation {
             session_menu: None,
             projects_state: HashMap::new(),
             search: None,
+            saved_surfaces: BTreeMap::new(),
         }
     }
 
@@ -147,14 +245,48 @@ impl Navigation {
                 .unwrap_or_else(|| Pane::leaf(tab.focused_id.clone()));
             let mut leaves = Vec::new();
             layout.leaves(&mut leaves);
-            let Some(session) = sessions.get(tab.focused_id.as_str()).copied().or_else(|| {
+            let session = sessions.get(tab.focused_id.as_str()).copied().or_else(|| {
                 leaves
                     .iter()
                     .find_map(|id| sessions.get(id.as_str()).copied())
-            }) else {
+            });
+            let project = session.map(|session| &session.cwd).or_else(|| {
+                tab.editor_panes
+                    .iter()
+                    .flat_map(|pane| &pane.files)
+                    .find(|file| !file.cwd.trim().is_empty())
+                    .map(|file| &file.cwd)
+            });
+            let Some(project) = project else {
                 continue;
             };
-            let project = &session.cwd;
+            self.remember_project(project);
+            if !tab.editor_panes.is_empty() {
+                let editor = &mut self
+                    .saved_surfaces
+                    .entry(project.clone())
+                    .or_default()
+                    .editor;
+                for pane in tab.editor_panes {
+                    for file in pane.files.iter().filter(|file| file.plain()) {
+                        if !editor.paths.iter().any(|path| path == &file.path) {
+                            editor.paths.push(file.path.clone());
+                        }
+                    }
+                    if tab.id == snapshot.active_tab_id
+                        && (pane.id == tab.focused_id || session.is_none())
+                    {
+                        if let Some(file) = pane
+                            .files
+                            .iter()
+                            .find(|file| file.id == pane.active_file_id && file.plain())
+                        {
+                            editor.active = Some(file.path.clone());
+                            editor.visible = true;
+                        }
+                    }
+                }
+            }
             let mut seen = std::collections::HashSet::new();
             let Some(layout) = layout.retain(&mut |id| {
                 sessions
@@ -175,7 +307,6 @@ impl Navigation {
                     self.titles.insert(id, session.title.clone());
                 }
             }
-            self.remember_project(project);
             if tab.id == snapshot.active_tab_id {
                 active = Some(focused.clone());
             }
@@ -185,6 +316,45 @@ impl Navigation {
                 focused,
                 layout,
             });
+        }
+        for dock in snapshot
+            .project_terminals
+            .into_iter()
+            .filter(|dock| !dock.project_path.trim().is_empty())
+        {
+            self.remember_project(&dock.project_path);
+            let tabs = dock
+                .pane
+                .files
+                .into_iter()
+                .filter(|file| file.terminal && !file.cwd.trim().is_empty())
+                .map(|file| dock::TabState {
+                    id: file.id,
+                    cwd: file.cwd,
+                    label: file.path,
+                })
+                .collect();
+            self.saved_surfaces
+                .entry(dock.project_path)
+                .or_default()
+                .terminal = dock::State {
+                tabs,
+                open: dock.open,
+                side: dock.side,
+                size: dock.size,
+                active: Some(dock.pane.active_file_id),
+            };
+        }
+        for target in snapshot.project_return_targets {
+            if let Some(id) = target.pane_id.or(target.tab_id) {
+                if let Some(tab) = self.tabs.iter().find(|tab| {
+                    tab.project.eq_ignore_ascii_case(&target.project_path)
+                        && (tab.id == id || tab.layout.contains(&id))
+                }) {
+                    self.project_sessions
+                        .insert(tab.project.clone(), tab.focused.clone());
+                }
+            }
         }
         active
     }
@@ -301,6 +471,139 @@ impl Navigation {
 }
 
 impl Workspace {
+    pub(super) fn apply_layout(&mut self, mut layout: SavedLayout, cx: &mut Context<Self>) {
+        let mut seen = HashSet::new();
+        layout.tabs.retain_mut(|tab| {
+            let Some(layout) = tab
+                .layout
+                .clone()
+                .retain(&mut |id| !id.is_empty() && seen.insert(id.to_owned()))
+            else {
+                return false;
+            };
+            if !layout.contains(&tab.focused) {
+                tab.focused = layout.first_leaf().to_owned();
+            }
+            tab.layout = layout;
+            !tab.project.trim().is_empty()
+        });
+        self.nav.tabs = layout.tabs;
+        self.nav.projects = layout.projects;
+        self.nav.project_sessions = layout.project_sessions.into_iter().collect();
+        self.nav.sidebar_open = layout.sidebar_open;
+        self.nav.saved_surfaces = layout.surfaces;
+        for record in layout
+            .blank_sessions
+            .into_iter()
+            .filter(|record| seen.contains(&record.id))
+        {
+            self.nav.set_title(&record.id, &record.title);
+            self.session_cache
+                .insert(record.id.clone(), std::rc::Rc::new(record));
+        }
+        for (id, text) in layout.drafts {
+            self.install_draft(id, text, cx);
+        }
+        self.open_project(layout.project, layout.active, cx);
+    }
+
+    pub(super) fn queue_layout_save(&mut self, cx: &mut Context<Self>) {
+        if !self.layout_ready {
+            return;
+        }
+        let revision = self.layout_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let token = self.layout_revision.clone();
+        let timer = cx.background_executor().timer(Duration::from_millis(240));
+        self.layout_save = Some(cx.spawn(async move |view, cx| {
+            timer.await;
+            let Ok((backend, layout)) =
+                view.update(cx, |view, cx| (view.backend.clone(), view.saved_layout(cx)))
+            else {
+                return;
+            };
+            let work = cx.background_executor().spawn(async move {
+                preferences::save_file(&backend, SavedLayout::FILENAME, &layout, token, revision)
+            });
+            if let Err(error) = work.await {
+                let _ = view.update(cx, |view, cx| {
+                    if view.layout_revision.load(Ordering::Acquire) == revision {
+                        view.error = Some(format!("Could not save the workspace layout. {error}"));
+                        cx.notify();
+                    }
+                });
+            }
+        }));
+    }
+
+    fn saved_layout(&self, cx: &Context<Self>) -> SavedLayout {
+        let mut surfaces = self.nav.saved_surfaces.clone();
+        for (project, state) in &self.nav.projects_state {
+            surfaces.insert(
+                project.clone(),
+                SavedSurfaces {
+                    editor: state.files.state(),
+                    terminal: state.terminal.state(),
+                    sidebar: state.sidebar,
+                },
+            );
+        }
+        surfaces.insert(
+            self.project.clone(),
+            SavedSurfaces {
+                editor: self.files.state(),
+                terminal: self.terminal.state(),
+                sidebar: self.nav.sidebar,
+            },
+        );
+        let blank_sessions = self
+            .session_cache
+            .values()
+            .filter(|record| record.created_at == 0 && self.nav.layout(&record.id).is_some())
+            .map(|record| (**record).clone())
+            .collect();
+        let drafts = self
+            .drafts
+            .iter()
+            .filter_map(|(id, draft)| {
+                let text = draft.read(cx).text();
+                (!text.is_empty()).then(|| (id.clone(), text.to_owned()))
+            })
+            .collect();
+        SavedLayout {
+            project: self.project.clone(),
+            active: self.requested_session.clone(),
+            tabs: self.nav.tabs.clone(),
+            projects: self.nav.projects.clone(),
+            project_sessions: self
+                .nav
+                .project_sessions
+                .iter()
+                .map(|(a, b)| (a.clone(), b.clone()))
+                .collect(),
+            surfaces,
+            blank_sessions,
+            drafts,
+            sidebar_open: self.nav.sidebar_open,
+        }
+    }
+
+    fn restore_surfaces(&mut self, project: &str) -> Option<ProjectSurfaces> {
+        let key = self
+            .nav
+            .saved_surfaces
+            .keys()
+            .find(|key| key.eq_ignore_ascii_case(project))
+            .cloned()?;
+        self.nav
+            .saved_surfaces
+            .remove(&key)
+            .map(|state| ProjectSurfaces {
+                files: Files::restore(state.editor),
+                terminal: Dock::restore(state.terminal),
+                sidebar: state.sidebar,
+            })
+    }
+
     pub(super) fn project_files_mut(&mut self, project: &str) -> Option<&mut Files> {
         if self.project == project {
             Some(&mut self.files)
@@ -312,25 +615,33 @@ impl Workspace {
         }
     }
 
-    pub(super) fn switch_project_surfaces(&mut self, project: &str, cx: &mut Context<Self>) {
+    pub(super) fn switch_project_surfaces(&mut self, project: &str) {
         let previous = ProjectSurfaces {
             files: std::mem::take(&mut self.files),
-            terminal: self.terminal.take(),
-            terminal_open: self.terminal_open,
+            terminal: std::mem::take(&mut self.terminal),
             sidebar: self.nav.sidebar,
         };
-        let next = self.nav.projects_state.remove(project).unwrap_or_default();
+        let next = self
+            .nav
+            .projects_state
+            .remove(project)
+            .or_else(|| self.restore_surfaces(project))
+            .unwrap_or_default();
         self.nav
             .projects_state
             .insert(self.project.clone(), previous);
         self.files = next.files;
         self.terminal = next.terminal;
-        self.terminal_open = next.terminal_open;
         self.nav.sidebar = next.sidebar;
         self.current_diff = None;
         self.file_context = None;
-        if self.nav.sidebar == Sidebar::Changes {
-            self.load_changes(project.to_owned(), cx);
+    }
+
+    pub(super) fn restore_current_surfaces(&mut self, project: &str) {
+        if let Some(state) = self.restore_surfaces(project) {
+            self.files = state.files;
+            self.terminal = state.terminal;
+            self.nav.sidebar = state.sidebar;
         }
     }
 
@@ -351,6 +662,7 @@ impl Workspace {
         {
             self.focus_after_close(self.nav.neighbor(index, &tab.project), cx);
         }
+        self.queue_layout_save(cx);
         cx.notify();
     }
 
@@ -360,6 +672,7 @@ impl Workspace {
         if self.requested_session.as_deref() == Some(id) {
             self.focus_after_close(next, cx);
         }
+        self.queue_layout_save(cx);
         cx.notify();
     }
 
@@ -420,6 +733,7 @@ impl Workspace {
         if sidebar == Sidebar::Changes {
             self.load_changes(self.project.clone(), cx);
         }
+        self.queue_layout_save(cx);
         cx.notify();
     }
 
@@ -1114,6 +1428,9 @@ impl Workspace {
     }
 
     pub(super) fn handle_close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_focused_terminal(window, cx) {
+            return;
+        }
         if self.files.visible && self.file_focus {
             self.close_active_file(window, cx);
         } else if let Some(tab_id) = self.requested_session.as_deref().and_then(|id| {
