@@ -15,19 +15,19 @@ pub(crate) const NOTIFICATION_PREFIX: &str = "reminder:";
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Reminder {
-    session_id: String,
-    due_at: i64,
-    fired_at: Option<i64>,
-    title: String,
+    pub(crate) session_id: String,
+    pub(crate) due_at: i64,
+    pub(crate) fired_at: Option<i64>,
+    pub(crate) title: String,
     harness: String,
-    cwd: String,
+    pub(crate) cwd: String,
 }
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeliveryPreferences {
-    notifications_enabled: bool,
-    sound: bool,
+    pub(crate) notifications_enabled: bool,
+    pub(crate) sound: bool,
 }
 
 #[derive(Clone, Serialize)]

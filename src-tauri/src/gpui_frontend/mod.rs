@@ -23,6 +23,7 @@ mod profile_login;
 mod provider;
 mod questions;
 mod queue;
+mod reminder_view;
 mod rich_text;
 mod settings;
 mod source_control;
@@ -136,6 +137,7 @@ struct Workspace {
     settings: settings::Settings,
     model_catalogs: HashMap<models::Key, models::Catalog>,
     usage: HashMap<usage::Key, usage::State>,
+    reminders: reminder_view::Reminders,
     terminal: dock::Dock,
     terminal_panes: HashMap<String, Entity<terminal::Terminal>>,
     updates: Vec<String>,
@@ -190,6 +192,7 @@ impl Workspace {
             settings: settings::Settings::default(),
             model_catalogs: HashMap::new(),
             usage: HashMap::new(),
+            reminders: reminder_view::Reminders::default(),
             terminal: dock::Dock::default(),
             terminal_panes: HashMap::new(),
             updates: Vec::new(),
@@ -238,6 +241,7 @@ impl Workspace {
         );
         this.load_preferences(cx);
         this.load_accounts(cx);
+        this.watch_reminders(cx);
         updates::check(cx);
         this
     }
@@ -918,6 +922,7 @@ impl Render for Workspace {
                     .when(self.explorer.has_overlay(), |body| {
                         body.child(self.explorer_overlay(cx))
                     })
+                    .children(self.reminder_notices(cx))
                     .child({
                         let center = div()
                             .flex_1()

@@ -1518,6 +1518,7 @@ impl Workspace {
                                                 .px_2()
                                                 .pb_1()
                                                 .text_size(super::theme::font_px(11.))
+                                                .child(self.reminder_controls(&session.id, cx))
                                                 .child(
                                                     control(format!("split-existing-{split}"))
                                                         .p_1()
