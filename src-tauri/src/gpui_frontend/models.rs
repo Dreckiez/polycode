@@ -377,7 +377,10 @@ async fn probe(app: AppHandle, key: &Key) -> Result<Vec<Model>, String> {
         .collect())
 }
 
-async fn json_line(child: &Child, accept: impl Fn(&Value) -> bool) -> Result<Value, String> {
+pub(super) async fn json_line(
+    child: &Child,
+    accept: impl Fn(&Value) -> bool,
+) -> Result<Value, String> {
     let mut error = None;
     while let Ok(message) = child.read().await {
         match message {
@@ -396,7 +399,7 @@ async fn json_line(child: &Child, accept: impl Fn(&Value) -> bool) -> Result<Val
     Err(error.unwrap_or_else(|| "The CLI closed before returning its model list".into()))
 }
 
-async fn read_stdout(child: &Child) -> Result<String, String> {
+pub(super) async fn read_stdout(child: &Child) -> Result<String, String> {
     let mut lines = String::new();
     let mut error = None;
     while let Ok(message) = child.read().await {
@@ -755,7 +758,7 @@ fn fallback_models(provider: Provider) -> Vec<Model> {
     }
 }
 
-fn strip_color(text: &str) -> String {
+pub(super) fn strip_color(text: &str) -> String {
     let mut output = String::new();
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {

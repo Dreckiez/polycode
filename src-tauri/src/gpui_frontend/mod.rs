@@ -25,6 +25,7 @@ mod settings;
 mod syntax;
 mod terminal;
 mod updates;
+mod usage;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -123,6 +124,7 @@ struct Workspace {
     settings_open: bool,
     settings: settings::Settings,
     model_catalogs: HashMap<models::Key, models::Catalog>,
+    usage: HashMap<usage::Key, usage::State>,
     terminal: dock::Dock,
     updates: Vec<String>,
     error: Option<String>,
@@ -177,6 +179,7 @@ impl Workspace {
             settings_open: false,
             settings: settings::Settings::default(),
             model_catalogs: HashMap::new(),
+            usage: HashMap::new(),
             terminal: dock::Dock::default(),
             updates: Vec::new(),
             error: None,
@@ -418,6 +421,7 @@ impl Workspace {
         self.requested_session = Some(id.to_owned());
         self.session = self.session_cache.get(id).cloned();
         self.composer = self.pane_input(id, cx);
+        self.refresh_active_usage(cx);
         self.queue_layout_save(cx);
         cx.notify();
     }
@@ -442,7 +446,7 @@ impl Workspace {
                     })
                     .collect::<Vec<_>>())
             },
-            |this, records, _| {
+            |this, records, cx| {
                 for (id, record) in records {
                     this.loading_sessions.remove(&id);
                     if this.nav.layout(&id).is_none() || this.session_cache.contains_key(&id) {
@@ -466,6 +470,7 @@ impl Workspace {
                         }
                     }
                 }
+                this.refresh_active_usage(cx);
             },
             cx,
         );

@@ -1494,19 +1494,25 @@ impl Workspace {
             .border_t_1()
             .border_color(rgb(0x2b2b2b))
             .when_some(self.session.as_ref(), |footer, session| {
-                let provider = super::provider::Provider::parse(&session.harness)
-                    .filter(|provider| provider.has_profiles());
+                let provider =
+                    super::provider::Provider::parse(&session.harness).filter(|provider| {
+                        provider.has_profiles() || *provider == super::provider::Provider::OpenCode
+                    });
                 let account =
                     self.account_label(&session.harness, session.provider_account_id.as_deref());
+                let quota = self.usage_caption(session);
                 footer
                     .child(
                         control("usage-chip")
                             .p_1()
-                            .child(if provider.is_some() {
-                                format!("{} · {account}", provider_name(&session.harness))
-                            } else {
-                                provider_name(&session.harness).to_owned()
-                            })
+                            .child(
+                                if provider.is_some_and(|provider| provider.has_profiles()) {
+                                    format!("{} · {account}", provider_name(&session.harness))
+                                } else {
+                                    provider_name(&session.harness).to_owned()
+                                },
+                            )
+                            .when(!quota.is_empty(), |chip| chip.child(format!(" · {quota}")))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(provider) = provider {
                                     this.toggle_account_menu(provider, cx);

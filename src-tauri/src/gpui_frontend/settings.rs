@@ -792,8 +792,11 @@ impl Workspace {
     pub(super) fn toggle_account_menu(&mut self, provider: Provider, cx: &mut Context<Self>) {
         self.settings.account_menu =
             (self.settings.account_menu != Some(provider)).then_some(provider);
-        if self.settings.profiles.is_none() {
+        if provider.has_profiles() && self.settings.profiles.is_none() {
             self.load_accounts(cx);
+        }
+        if self.settings.account_menu.is_some() {
+            self.refresh_active_usage(cx);
         }
         cx.notify();
     }
@@ -811,6 +814,11 @@ impl Workspace {
             .iter()
             .flatten()
             .find(|entry| entry.provider == provider);
+        let usage = self
+            .session
+            .as_ref()
+            .filter(|session| session.harness == id)
+            .and_then(|session| self.usage_panel(session, cx));
         Some(
             div()
                 .border_t_1()
@@ -820,22 +828,28 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .gap_1()
+                .when_some(usage, |row, usage| row.child(usage))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .child(div().flex_1().px_2().child(format!(
-                            "Switch {} account for new sessions",
-                            provider_name(id)
-                        )))
-                        .child(
-                            control("manage-provider-accounts")
-                                .p_1()
-                                .child("Manage accounts…")
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.open_account_settings(cx)),
-                                ),
-                        )
+                        .child(div().flex_1().px_2().child(if provider.has_profiles() {
+                            format!("Switch {} account for new sessions", provider_name(id))
+                        } else {
+                            provider_name(id).to_owned()
+                        }))
+                        .when(provider.has_profiles(), |row| {
+                            row.child(
+                                control("manage-provider-accounts")
+                                    .p_1()
+                                    .child("Manage accounts…")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.open_account_settings(cx)
+                                        }),
+                                    ),
+                            )
+                        })
                         .child(control("close-account-menu").p_1().child("×").on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.settings.account_menu = None;
