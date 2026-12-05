@@ -39,6 +39,10 @@ impl Provider {
         matches!(self, Self::Antigravity | Self::Claude | Self::Codex)
     }
 
+    pub(super) fn supports_steer(self) -> bool {
+        !matches!(self, Self::Fx | Self::Grok)
+    }
+
     pub(super) fn parse(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|provider| provider.id() == id)
     }
@@ -104,6 +108,10 @@ pub(super) enum Event {
         questions: Vec<Question>,
     },
     QuestionsClosed(Value),
+    Steered {
+        id: String,
+        error: Option<String>,
+    },
 }
 
 pub(super) enum Message {
@@ -112,6 +120,7 @@ pub(super) enum Message {
     Ended(Option<i32>),
     Decide { id: Value, allow: bool },
     Answer { id: Value, answers: Vec<Answer> },
+    Steer { id: String, prompt: Prompt },
     Stream(String),
     StreamEnded(Option<String>),
     Stop,
@@ -153,6 +162,21 @@ impl Turn {
     pub(super) fn answer(&self, id: Value, answers: Vec<Answer>) {
         let _ = self.0.try_send(Message::Answer { id, answers });
     }
+
+    pub(super) fn steer(&self, id: String, prompt: Prompt) -> bool {
+        self.0.try_send(Message::Steer { id, prompt }).is_ok()
+    }
+}
+
+pub(super) fn report_steer(
+    events: &Sender<Result<Event, String>>,
+    id: String,
+    result: Result<(), String>,
+) {
+    let _ = events.try_send(Ok(Event::Steered {
+        id,
+        error: result.err(),
+    }));
 }
 
 impl Drop for Turn {

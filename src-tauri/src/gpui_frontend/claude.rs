@@ -4,7 +4,7 @@ use super::attachments::Prompt;
 use async_channel::Sender;
 use serde_json::{json, Value};
 
-use super::provider::{Child, Event, Message};
+use super::provider::{report_steer, Child, Event, Message};
 use super::questions::Question;
 use crate::session_store::SessionUpsert;
 
@@ -103,6 +103,22 @@ pub(super) async fn run(
             },
             Message::Stderr(_) | Message::Stream(_) | Message::StreamEnded(_) => continue,
             Message::Stop => return Ok(()),
+            Message::Steer { id, mut prompt } => {
+                let result = if sent {
+                    if effort == Some("ultrathink") {
+                        prompt.text = format!("ultrathink: {}", prompt.text);
+                    }
+                    let content = prompt.claude().await;
+                    child.write(
+                        json!({"type":"user","session_id":"","parent_tool_use_id":null,
+                        "message":{"role":"user","content":content}}),
+                    )
+                } else {
+                    Err("Claude Code is still opening the conversation".into())
+                };
+                report_steer(events, id, result);
+                continue;
+            }
             Message::Ended(_) => return Err("Claude Code closed before finishing the turn".into()),
             Message::Decide { id, allow } => {
                 if let Some(id) = id.as_str() {

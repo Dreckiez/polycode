@@ -1,9 +1,11 @@
+use std::collections::HashMap;
+
 use super::attachments::Prompt;
 use async_channel::Sender;
 use serde_json::{json, Value};
 
 use super::{
-    provider::{Child, Event, Message},
+    provider::{report_steer, Child, Event, Message},
     questions::Question,
 };
 use crate::session_store::SessionUpsert;
@@ -53,9 +55,29 @@ pub(super) async fn run(
     let mut approvals = Vec::<(Value, Option<Value>)>::new();
     let mut questions = Vec::new();
     let mut started = false;
+    let mut thread_id: Option<String> = None;
+    let mut turn_id: Option<String> = None;
+    let mut steer_requests = HashMap::new();
+    let mut request_id = 10_u64;
     while let Ok(message) = child.read().await {
         let message = match message {
             Message::Stop => return Ok(()),
+            Message::Steer { id, prompt } => {
+                if let Some((thread, turn)) = thread_id.as_ref().zip(turn_id.as_ref()) {
+                    request_id += 1;
+                    match write(json!({"id":request_id,"method":"turn/steer","params":{
+                        "threadId":thread,"expectedTurnId":turn,"input":prompt.codex()
+                    }})) {
+                        Ok(()) => {
+                            steer_requests.insert(request_id, id);
+                        }
+                        Err(error) => report_steer(events, id, Err(error)),
+                    }
+                } else {
+                    report_steer(events, id, Err("Codex has not started the turn".into()));
+                }
+                continue;
+            }
             Message::Ended(_) => {
                 return Err("Codex closed the session before finishing the turn".into())
             }
@@ -196,12 +218,25 @@ pub(super) async fn run(
                     }
                     return Ok(());
                 }
+                "turn/started" => {
+                    turn_id = params["turn"]["id"].as_str().map(str::to_owned);
+                }
                 _ => {
                     if let Some(event) = transcript_event(method, params) {
                         let _ = events.try_send(Ok(event));
                     }
                 }
             }
+            continue;
+        }
+        if let Some(id) = message["id"]
+            .as_u64()
+            .and_then(|id| steer_requests.remove(&id))
+        {
+            let result = message["error"]["message"]
+                .as_str()
+                .map_or(Ok(()), |error| Err(error.to_owned()));
+            report_steer(events, id, result);
             continue;
         }
         if let Some(error) = message["error"]["message"].as_str() {
@@ -229,6 +264,7 @@ pub(super) async fn run(
                 let thread = message["result"]["thread"]["id"]
                     .as_str()
                     .ok_or("Codex did not return a thread ID")?;
+                thread_id = Some(thread.to_owned());
                 let _ = events.try_send(Ok(Event::Thread(thread.to_owned())));
                 let mut params = json!({
                     "threadId":thread,"input":prompt.codex(),
@@ -245,6 +281,11 @@ pub(super) async fn run(
                 }
                 write(json!({"id":3,"method":"turn/start","params":params}))?;
                 started = true;
+            }
+            Some(3) => {
+                if turn_id.is_none() {
+                    turn_id = message["result"]["turn"]["id"].as_str().map(str::to_owned);
+                }
             }
             _ => {}
         }

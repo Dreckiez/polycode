@@ -591,6 +591,20 @@ impl Workspace {
                 (!text.is_empty()).then(|| (id.clone(), text.to_owned()))
             })
             .collect();
+        let mut queues: BTreeMap<_, _> = self
+            .queues
+            .iter()
+            .filter(|(_, queue)| !queue.messages.is_empty())
+            .map(|(id, queue)| (id.clone(), queue.clone()))
+            .collect();
+        for (id, turn) in &self.turns {
+            if !turn.steering.is_empty() {
+                let queue = queues.entry(id.clone()).or_default();
+                for message in turn.steering.iter().rev() {
+                    queue.messages.push_front(message.clone());
+                }
+            }
+        }
         SavedLayout {
             project: self.project.clone(),
             active: self.requested_session.clone(),
@@ -611,12 +625,7 @@ impl Workspace {
                 .filter(|(_, files)| !files.is_empty())
                 .map(|(id, files)| (id.clone(), files.clone()))
                 .collect(),
-            queues: self
-                .queues
-                .iter()
-                .filter(|(_, queue)| !queue.messages.is_empty())
-                .map(|(id, queue)| (id.clone(), queue.clone()))
-                .collect(),
+            queues,
             sidebar_open: self.nav.sidebar_open,
         }
     }

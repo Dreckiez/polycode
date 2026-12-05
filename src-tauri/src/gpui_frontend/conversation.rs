@@ -10,6 +10,7 @@ use super::{
     navigation::provider_name,
     provider::{self, Provider},
     questions::QuestionForm,
+    queue::QueuedMessage,
     Workspace,
 };
 use crate::session_store::{self, SessionRecord, SessionUpsert};
@@ -22,6 +23,7 @@ pub(super) struct ActiveTurn {
     pub(super) questions: Vec<QuestionForm>,
     pub(super) anchor_pending: bool,
     interrupted: bool,
+    pub(super) steering: Vec<QueuedMessage>,
 }
 
 struct LiveItem {
@@ -30,6 +32,7 @@ struct LiveItem {
     role: &'static str,
     text: String,
     tool: Option<Value>,
+    user_message: Option<Value>,
 }
 
 pub(super) enum ComposerOptions {
@@ -61,6 +64,7 @@ impl ActiveTurn {
             role,
             text: String::new(),
             tool: None,
+            user_message: None,
         });
         self.output
             .last_mut()
@@ -138,12 +142,16 @@ impl ActiveTurn {
                 self.questions.push(QuestionForm::new(id, questions, cx));
             }
             provider::Event::QuestionsClosed(id) => self.questions.retain(|form| form.id != id),
+            provider::Event::Steered { .. } => {}
         }
     }
 }
 
 impl LiveItem {
     fn block(&self, finished: bool) -> Value {
+        if let Some(message) = &self.user_message {
+            return message.clone();
+        }
         let mut value = json!({"id":self.id,"role":self.role,"text":self.text});
         if self.role == "tool" {
             let mut tool = self.tool.clone().unwrap_or_else(
@@ -223,7 +231,19 @@ impl Workspace {
         if prompt.is_empty() {
             return;
         }
-        if self.turns.contains_key(id)
+        if self.can_steer_followup(id, provider) {
+            let message = QueuedMessage::new(prompt);
+            if let Some(turn) = self.turns.get_mut(id) {
+                if turn
+                    .process
+                    .steer(message.id.clone(), message.prompt.clone())
+                {
+                    turn.steering.push(message);
+                } else {
+                    self.queue_message(id, message.prompt, cx);
+                }
+            }
+        } else if self.turns.contains_key(id)
             || self.saving_sessions.contains(id)
             || self
                 .queues
@@ -239,6 +259,19 @@ impl Workspace {
         self.composer_options = None;
         composer.update(cx, |input, cx| input.clear(cx));
         self.queue_layout_save(cx);
+        cx.notify();
+    }
+
+    fn can_steer_followup(&self, id: &str, provider: Provider) -> bool {
+        provider.supports_steer()
+            && !self.settings.general().queue_follow_ups
+            && !self
+                .queues
+                .get(id)
+                .is_some_and(|queue| !queue.messages.is_empty())
+            && self.turns.get(id).is_some_and(|turn| {
+                !turn.interrupted && turn.approvals.is_empty() && turn.questions.is_empty()
+            })
     }
 
     pub(super) fn begin_message(
@@ -295,6 +328,7 @@ impl Workspace {
                 questions: Vec::new(),
                 anchor_pending: self.settings.general().anchor_prompt,
                 interrupted: false,
+                steering: Vec::new(),
             },
         );
         cx.spawn(async move |view, cx| {
@@ -305,6 +339,9 @@ impl Workspace {
                             .chain((0..15).map_while(|_| events.try_recv().ok()))
                         {
                             match event {
+                                Ok(provider::Event::Steered { id: message, error }) => {
+                                    view.settle_steer(&id, &message, error, cx);
+                                }
                                 Ok(event) => {
                                     if let Some(turn) = view.turns.get_mut(&id) {
                                         turn.receive(event, cx);
@@ -345,6 +382,13 @@ impl Workspace {
         let Some(mut turn) = self.turns.remove(id) else {
             return;
         };
+        if !turn.steering.is_empty() {
+            let queue = self.queues.entry(id.to_owned()).or_default();
+            queue.paused = true;
+            for pending in turn.steering.drain(..).rev() {
+                queue.messages.push_front(pending);
+            }
+        }
         if turn.interrupted {
             if let Some(queue) = self.queues.get_mut(id) {
                 queue.paused = true;
@@ -421,6 +465,32 @@ impl Workspace {
         cx.notify();
     }
 
+    fn settle_steer(
+        &mut self,
+        session: &str,
+        id: &str,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(turn) = self.turns.get_mut(session) else {
+            return;
+        };
+        let Some(index) = turn.steering.iter().position(|message| message.id == id) else {
+            return;
+        };
+        let pending = turn.steering.remove(index);
+        if let Some(error) = error {
+            let queue = self.queues.entry(session.to_owned()).or_default();
+            queue.paused |= turn.interrupted;
+            queue.messages.push_back(pending);
+            self.error = Some(format!("Follow-up queued. {error}"));
+        } else {
+            let item = turn.item(id.to_owned(), "user");
+            item.user_message = Some(user_message(&pending.prompt));
+        }
+        self.queue_layout_save(cx);
+    }
+
     pub(super) fn live_turn(&self, session: &str) -> Vec<Value> {
         let Some(turn) = self.turns.get(session) else {
             return Vec::new();
@@ -448,6 +518,9 @@ impl Workspace {
         let mut composer = div().flex().flex_col().gap_1();
         if let Some(turn) = turn {
             composer = composer.child(self.turn_controls(session, turn, cx));
+            if !turn.steering.is_empty() {
+                composer = composer.child(div().text_xs().child("Sending follow-up…"));
+            }
         } else if saving {
             composer = composer.child(div().text_sm().child("Saving conversation…"));
         }
@@ -515,6 +588,8 @@ impl Workspace {
     fn composer_input(&self, session: &SessionRecord, busy: bool, cx: &mut Context<Self>) -> Div {
         let session_id = session.id.clone();
         let drop_session = session_id.clone();
+        let steering = Provider::parse(&session.harness)
+            .is_some_and(|provider| self.can_steer_followup(&session.id, provider));
         if Provider::parse(&session.harness).is_none() {
             return div()
                 .text_sm()
@@ -561,7 +636,13 @@ impl Workspace {
                         .is_some_and(|queue| !queue.messages.is_empty());
                     row.child(
                         control("send-message")
-                            .child(if busy || queued { "Queue" } else { "Send" })
+                            .child(if steering {
+                                "Steer"
+                            } else if busy || queued {
+                                "Queue"
+                            } else {
+                                "Send"
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.send_message(&session_id, cx)
                             })),
@@ -790,13 +871,16 @@ fn access_label(mode: &str) -> &'static str {
 
 fn append_user_message(session: &mut SessionUpsert, prompt: &Prompt) {
     if let Some(blocks) = session.blocks.as_array_mut() {
-        let mut block =
-            json!({"id":uuid::Uuid::new_v4().to_string(),"role":"user","text":prompt.text});
-        if !prompt.attachments.is_empty() {
-            block["attachments"] = json!(prompt.attachments);
-        }
-        blocks.push(block);
+        blocks.push(user_message(prompt));
     }
+}
+
+fn user_message(prompt: &Prompt) -> Value {
+    let mut block = json!({"id":uuid::Uuid::new_v4().to_string(),"role":"user","text":prompt.text});
+    if !prompt.attachments.is_empty() {
+        block["attachments"] = json!(prompt.attachments);
+    }
+    block
 }
 
 fn session_update(session: &SessionRecord) -> SessionUpsert {

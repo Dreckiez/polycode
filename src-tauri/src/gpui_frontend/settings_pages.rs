@@ -70,6 +70,31 @@ impl Workspace {
             )
             .child(
                 setting(
+                    "Follow-up behavior",
+                    "Choose what happens when you send while an agent is working.",
+                )
+                .child(
+                    div().flex().gap_1().children(
+                        [("Steer", false), ("Queue", true)]
+                            .into_iter()
+                            .map(|(label, queue)| {
+                                control(label)
+                                    .p_1()
+                                    .when(settings.queue_follow_ups == queue, |button| {
+                                        button.bg(rgb(0x324159))
+                                    })
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.preferences.general.queue_follow_ups = queue;
+                                        this.save_preferences(cx);
+                                        cx.notify();
+                                    }))
+                            }),
+                    ),
+                ),
+            )
+            .child(
+                setting(
                     "Working agents",
                     "Show active conversations and completed turns from other tabs.",
                 )

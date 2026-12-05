@@ -27,6 +27,7 @@ pub(super) struct General {
     pub(super) anchor_prompt: bool,
     pub(super) notes_enabled: bool,
     pub(super) live_agents: bool,
+    pub(super) queue_follow_ups: bool,
 }
 
 impl Default for General {
@@ -36,6 +37,7 @@ impl Default for General {
             anchor_prompt: true,
             notes_enabled: true,
             live_agents: true,
+            queue_follow_ups: false,
         }
     }
 }

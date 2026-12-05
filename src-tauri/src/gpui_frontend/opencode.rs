@@ -11,7 +11,7 @@ use url::Url;
 
 use super::{
     acp::native_model,
-    provider::{Child, Event, Message},
+    provider::{report_steer, Child, Event, Message},
     questions::Question,
 };
 use crate::{harness, session_store::SessionUpsert};
@@ -31,6 +31,7 @@ struct Conversation<'a> {
     messages: HashMap<String, bool>,
     parts: HashMap<String, Part>,
     parents: HashMap<String, Option<String>>,
+    prompt_options: Value,
 }
 
 #[derive(Default)]
@@ -110,7 +111,6 @@ pub(super) async fn run(
     }
     let mut body = json!({
         "agent":session.model_settings["agent"].as_str().filter(|agent| *agent != "plan" && !agent.is_empty()).unwrap_or("build"),
-        "parts":prompt.opencode()
     });
     if !model.is_empty() && model != "default" {
         let (provider, model) = model
@@ -122,6 +122,8 @@ pub(super) async fn run(
     if let Some(variant) = session.model_settings["variant"].as_str() {
         body["variant"] = json!(variant);
     }
+    let prompt_options = body.clone();
+    body["parts"] = json!(prompt.opencode());
     client
         .request(
             "POST",
@@ -139,6 +141,7 @@ pub(super) async fn run(
         messages: HashMap::new(),
         parts: HashMap::new(),
         parents: HashMap::new(),
+        prompt_options,
     }
     .listen()
     .await
@@ -267,6 +270,20 @@ impl Conversation<'_> {
                         )
                         .await;
                     return Ok(());
+                }
+                Message::Steer { id, prompt } => {
+                    let mut body = self.prompt_options.clone();
+                    body["parts"] = json!(prompt.opencode());
+                    let result = self
+                        .client
+                        .request(
+                            "POST",
+                            &route("session", &self.session, Some("prompt_async")),
+                            Some(body),
+                        )
+                        .await
+                        .map(|_| ());
+                    report_steer(self.events, id, result);
                 }
                 Message::Stdout(_) | Message::Stderr(_) => {}
             }

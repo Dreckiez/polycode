@@ -5,7 +5,7 @@ use async_channel::Sender;
 use gpui::{BackgroundExecutor, FutureExt};
 use serde_json::{json, Value};
 
-use super::provider::{Child, Event, Message, Provider};
+use super::provider::{report_steer, Child, Event, Message, Provider};
 use super::questions::{Answer, Question};
 use crate::session_store::SessionUpsert;
 
@@ -333,6 +333,19 @@ impl Acp<'_> {
                         }));
                     }
                     return Err(Failure::Stopped);
+                }
+                Ok(Message::Steer { id, prompt }) => {
+                    let result = if let Some(thread) = self
+                        .thread
+                        .as_ref()
+                        .filter(|_| live && self.provider == Provider::Cursor)
+                    {
+                        let content = prompt.acp().await;
+                        self.child.write(json!({"jsonrpc":"2.0","method":"session/steer","params":{"sessionId":thread,"prompt":content}}))
+                    } else {
+                        Err("The provider has no active turn to steer".into())
+                    };
+                    report_steer(self.events, id, result);
                 }
                 Ok(Message::Ended(code)) => {
                     return Err(Failure::Transport(self.stderr.take().unwrap_or_else(

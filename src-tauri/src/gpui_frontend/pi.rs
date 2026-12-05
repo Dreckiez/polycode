@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::{
     acp::native_model,
-    provider::{Child, Event, Message, Provider},
+    provider::{report_steer, Child, Event, Message, Provider},
     questions::{OptionItem, Question},
 };
 use crate::session_store::SessionUpsert;
@@ -29,6 +29,9 @@ struct Rpc<'a> {
     stderr: Option<String>,
     extensions: HashMap<String, ExtensionRequest>,
     executor: BackgroundExecutor,
+    steering: HashMap<String, String>,
+    prompt_running: bool,
+    provider: Provider,
 }
 
 pub(super) async fn run(
@@ -68,6 +71,9 @@ pub(super) async fn run(
         stderr: None,
         extensions: HashMap::new(),
         executor,
+        steering: HashMap::new(),
+        prompt_running: false,
+        provider,
     };
     let result = rpc
         .converse(
@@ -130,6 +136,7 @@ impl Rpc<'_> {
         }
 
         let request = self.write_command(prompt.pi().await)?;
+        self.prompt_running = true;
         let mut error = None;
         let mut retrying = false;
         let mut compacting = false;
@@ -235,6 +242,7 @@ impl Rpc<'_> {
                     && !retrying
                     && !compacting)
             {
+                self.prompt_running = false;
                 if let Some(error) = error {
                     return Err(error);
                 }
@@ -335,6 +343,22 @@ impl Rpc<'_> {
                     let Ok(frame) = serde_json::from_str::<Value>(&line) else {
                         continue;
                     };
+                    if frame["type"] == "response" {
+                        if let Some(id) =
+                            frame["id"].as_str().and_then(|id| self.steering.remove(id))
+                        {
+                            let result = if frame["success"] == true {
+                                Ok(())
+                            } else {
+                                Err(frame["error"]
+                                    .as_str()
+                                    .unwrap_or("The provider rejected the follow-up")
+                                    .into())
+                            };
+                            report_steer(self.events, id, result);
+                            continue;
+                        }
+                    }
                     if frame["type"] == "extension_ui_request" {
                         self.extension(frame);
                     } else {
@@ -374,6 +398,30 @@ impl Rpc<'_> {
                     self.stopped = true;
                     let _ = self.write_command(json!({"type":"abort"}));
                     return Err("Turn cancelled".into());
+                }
+                Message::Steer { id, prompt } => {
+                    if !self.prompt_running {
+                        report_steer(
+                            self.events,
+                            id,
+                            Err("The provider has no active turn to steer".into()),
+                        );
+                        continue;
+                    }
+                    let streaming_command =
+                        self.provider == Provider::Omp && prompt.text.starts_with('/');
+                    let mut command = prompt.pi().await;
+                    if streaming_command {
+                        command["streamingBehavior"] = json!("steer");
+                    } else {
+                        command["type"] = json!("steer");
+                    }
+                    match self.write_command(command) {
+                        Ok(request) => {
+                            self.steering.insert(request, id);
+                        }
+                        Err(error) => report_steer(self.events, id, Err(error)),
+                    }
                 }
                 Message::Ended(code) => {
                     return Err(self

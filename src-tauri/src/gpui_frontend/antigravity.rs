@@ -2,7 +2,7 @@ use super::attachments::Prompt;
 use async_channel::Sender;
 use serde_json::{json, Value};
 
-use super::provider::{Child, Event, Message};
+use super::provider::{report_steer, Child, Event, Message};
 use crate::session_store::SessionUpsert;
 
 pub(super) async fn run(
@@ -56,37 +56,44 @@ pub(super) async fn run(
     let mut auth_required = false;
     let mut tool_parameters = std::collections::HashMap::<u64, (String, Value)>::new();
     while let Ok(message) = child.read().await {
-        let event: Value = match message {
-            Message::Stdout(line) => match serde_json::from_str(&line) {
-                Ok(event) => event,
-                Err(_) => continue,
-            },
-            Message::Stderr(line) => {
-                let lower = line.to_ascii_lowercase();
-                auth_required |= [
-                    "authentication required",
-                    "not authenticated",
-                    "not signed in",
-                    "sign-in expired",
-                ]
-                .iter()
-                .any(|phrase| lower.contains(phrase));
-                continue;
-            }
-            Message::Stop => return Ok(()),
-            Message::Ended(_) => {
-                return Err(if auth_required {
-                    "Antigravity sign-in expired"
-                } else {
-                    "Antigravity closed before finishing the turn"
+        let event: Value =
+            match message {
+                Message::Stdout(line) => match serde_json::from_str(&line) {
+                    Ok(event) => event,
+                    Err(_) => continue,
+                },
+                Message::Stderr(line) => {
+                    let lower = line.to_ascii_lowercase();
+                    auth_required |= [
+                        "authentication required",
+                        "not authenticated",
+                        "not signed in",
+                        "sign-in expired",
+                    ]
+                    .iter()
+                    .any(|phrase| lower.contains(phrase));
+                    continue;
                 }
-                .into())
-            }
-            Message::Decide { .. }
-            | Message::Answer { .. }
-            | Message::Stream(_)
-            | Message::StreamEnded(_) => continue,
-        };
+                Message::Stop => return Ok(()),
+                Message::Steer { id, prompt } => {
+                    report_steer(events, id, child.write(json!({
+                    "event":"user","message":{"content":[{"type":"text","text":prompt.paths()}]}
+                })));
+                    continue;
+                }
+                Message::Ended(_) => {
+                    return Err(if auth_required {
+                        "Antigravity sign-in expired"
+                    } else {
+                        "Antigravity closed before finishing the turn"
+                    }
+                    .into())
+                }
+                Message::Decide { .. }
+                | Message::Answer { .. }
+                | Message::Stream(_)
+                | Message::StreamEnded(_) => continue,
+            };
         match event["event"].as_str() {
             Some("init") => {
                 if let Some(thread) = event["conversation_id"]
