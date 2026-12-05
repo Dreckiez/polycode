@@ -1,12 +1,29 @@
 use gpui::{div, prelude::*, px, rgb, Context, Div};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
-use super::{control, Workspace};
+use super::{
+    control,
+    syntax::{self, Span},
+    Workspace,
+};
 use crate::fs::{self, GitDiffIndex, GitFileDiff};
 
 pub(super) struct Diff {
     pub(super) path: String,
     pub(super) staged: bool,
     contents: Option<GitFileDiff>,
+    cancelled: Arc<AtomicBool>,
+    original_syntax: Vec<Span>,
+    current_syntax: Vec<Span>,
+}
+
+impl Drop for Diff {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Workspace {
@@ -28,12 +45,17 @@ impl Workspace {
         self.settings_open = false;
         self.files.close();
         self.nav.close_overlays();
+        let cancelled = Arc::new(AtomicBool::new(false));
         self.current_diff = Some(Diff {
             path: path.clone(),
             staged,
             contents: None,
+            cancelled: cancelled.clone(),
+            original_syntax: Vec::new(),
+            current_syntax: Vec::new(),
         });
         let project = self.project.clone();
+        let load = cancelled.clone();
         self.request(
             move |_| {
                 let diff = tauri::async_runtime::block_on(fs::git_file_diff(
@@ -41,13 +63,23 @@ impl Workspace {
                     path.clone(),
                     staged,
                 ))?;
-                Ok((project, path, staged, diff))
+                Ok((project, load, diff))
             },
-            |this, (project, path, staged, diff), _| {
+            |this, (project, load, diff), cx| {
                 if project == this.project {
                     if let Some(selection) = this.current_diff.as_mut() {
-                        if selection.path == path && selection.staged == staged {
+                        if Arc::ptr_eq(&selection.cancelled, &load) {
+                            let work = (!diff.binary && !diff.too_large).then(|| {
+                                (
+                                    diff.path.clone(),
+                                    diff.original.clone(),
+                                    diff.current.clone(),
+                                )
+                            });
                             selection.contents = Some(diff);
+                            if let Some((path, original, current)) = work {
+                                this.highlight_diff(path, original, current, load, cx);
+                            }
                         }
                     }
                 }
@@ -55,6 +87,37 @@ impl Workspace {
             cx,
         );
         cx.notify();
+    }
+
+    fn highlight_diff(
+        &mut self,
+        path: String,
+        original: String,
+        current: String,
+        flag: Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        let worker = flag.clone();
+        let task = cx.background_executor().spawn(async move {
+            let original = syntax::analyze(&path, &original, worker.clone()).unwrap_or_default();
+            let current = syntax::analyze(&path, &current, worker).unwrap_or_default();
+            (original, current)
+        });
+        cx.spawn(async move |view, cx| {
+            let (original, current) = task.await;
+            let _ = view.update(cx, |view, cx| {
+                if let Some(diff) = view
+                    .current_diff
+                    .as_mut()
+                    .filter(|diff| Arc::ptr_eq(&diff.cancelled, &flag))
+                {
+                    diff.original_syntax = original;
+                    diff.current_syntax = current;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn stage_change(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
@@ -239,11 +302,23 @@ impl Workspace {
                 view.child(
                     div().flex().flex_1().min_h_0().children(
                         [
-                            ("original", "Before", &contents.original, 0xe39e9a),
-                            ("current", "After", &contents.current, 0x9cd3a0),
+                            (
+                                "original",
+                                "Before",
+                                &contents.original,
+                                0xe39e9a,
+                                &diff.original_syntax,
+                            ),
+                            (
+                                "current",
+                                "After",
+                                &contents.current,
+                                0x9cd3a0,
+                                &diff.current_syntax,
+                            ),
                         ]
                         .into_iter()
-                        .map(|(id, label, text, tone)| {
+                        .map(|(id, label, text, tone, spans)| {
                             div()
                                 .flex_1()
                                 .min_w_0()
@@ -262,7 +337,7 @@ impl Workspace {
                                         .font_family("Consolas")
                                         .whitespace_nowrap()
                                         .text_size(px(13.))
-                                        .child(text.clone()),
+                                        .child(syntax::highlighted(text.clone(), spans)),
                                 )
                         }),
                     ),

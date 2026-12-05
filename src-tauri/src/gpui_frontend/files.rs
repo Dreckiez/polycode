@@ -324,7 +324,8 @@ impl Workspace {
                                 } else {
                                     content
                                 };
-                                let input = cx.new(|cx| Input::new(saved.clone(), cx));
+                                let input =
+                                    cx.new(|cx| Input::new_file(path.clone(), saved.clone(), cx));
                                 cx.observe(&input, |_, _, cx| cx.notify()).detach();
                                 FileContent::Text {
                                     input,

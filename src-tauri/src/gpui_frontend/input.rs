@@ -1,11 +1,19 @@
-use std::ops::Range;
+use std::{
+    ops::Range,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
+use super::syntax::{self, Span};
 use gpui::{
     div, fill, point, prelude::*, px, relative, rgb, size, App, AvailableSpace, Bounds,
     ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId,
-    MouseButton, MouseDownEvent, Pixels, Point, Style, TextAlign, TextRun, UTF16Selection, Window,
-    WrappedLine,
+    MouseButton, MouseDownEvent, Pixels, Point, Style, Task, TextAlign, TextRun, UTF16Selection,
+    Window, WrappedLine,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -20,6 +28,20 @@ pub(super) struct Input {
     marked: Option<Range<usize>>,
     focus: FocusHandle,
     layout: Option<(Bounds<Pixels>, Vec<WrappedLine>)>,
+    path: Option<String>,
+    syntax: Arc<Vec<Span>>,
+    analysis: Option<HighlightJob>,
+}
+
+struct HighlightJob {
+    cancelled: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+
+impl Drop for HighlightJob {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Input {
@@ -31,7 +53,17 @@ impl Input {
             marked: None,
             focus: cx.focus_handle(),
             layout: None,
+            path: None,
+            syntax: Arc::new(Vec::new()),
+            analysis: None,
         }
+    }
+
+    pub(super) fn new_file(path: String, text: String, cx: &mut Context<Self>) -> Self {
+        let mut input = Self::new(text, cx);
+        input.path = Some(path);
+        input.highlight(Duration::ZERO, cx);
+        input
     }
 
     pub(super) fn text(&self) -> &str {
@@ -39,7 +71,7 @@ impl Input {
     }
 
     pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
-        self.replace(0..self.text.len(), "");
+        self.replace(0..self.text.len(), "", cx);
         cx.notify();
     }
 
@@ -51,13 +83,61 @@ impl Input {
         self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
     }
 
-    fn replace(&mut self, range: Range<usize>, text: &str) {
+    fn replace(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
         let start = range.start;
+        let old_end = range.end;
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         self.text.replace_range(range, &text);
         self.cursor = start + text.len();
         self.anchor = self.cursor;
         self.marked = None;
+        if self.path.is_some() {
+            let new_end = self.cursor;
+            Arc::make_mut(&mut self.syntax).retain_mut(|span| {
+                if span.bytes.end <= start {
+                    return true;
+                }
+                if span.bytes.start >= old_end {
+                    span.bytes = (span.bytes.start - old_end + new_end)
+                        ..(span.bytes.end - old_end + new_end);
+                    return true;
+                }
+                false
+            });
+            self.highlight(Duration::from_millis(180), cx);
+        }
+    }
+
+    fn highlight(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        self.analysis = None;
+        let text = self.text.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_flag = cancelled.clone();
+        let executor = cx.background_executor().clone();
+        let task = cx.spawn(async move |input, cx| {
+            if !delay.is_zero() {
+                executor.timer(delay).await;
+            }
+            let active = worker_flag.clone();
+            let result = executor
+                .spawn(async move { syntax::analyze(&path, &text, active) })
+                .await;
+            let Ok(spans) = result else { return };
+            let _ = input.update(cx, |input, cx| {
+                if worker_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                input.syntax = Arc::new(spans);
+                cx.notify();
+            });
+        });
+        self.analysis = Some(HighlightJob {
+            cancelled,
+            _task: task,
+        });
     }
 
     fn utf16(&self, byte: usize) -> usize {
@@ -116,13 +196,13 @@ impl Input {
                             self.text[selected.clone()].to_owned(),
                         ));
                         if key.key == "x" {
-                            self.replace(selected, "");
+                            self.replace(selected, "", cx);
                         }
                     }
                 }
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        self.replace(selected, &text);
+                        self.replace(selected, &text, cx);
                     }
                 }
                 _ => return,
@@ -162,6 +242,7 @@ impl Input {
                         selected
                     },
                     "",
+                    cx,
                 ),
                 "delete" => self.replace(
                     if selected.is_empty() {
@@ -170,8 +251,9 @@ impl Input {
                         selected
                     },
                     "",
+                    cx,
                 ),
-                "enter" => self.replace(selected, "\n"),
+                "enter" => self.replace(selected, "\n", cx),
                 _ => return,
             }
         }
@@ -264,7 +346,7 @@ impl EntityInputHandler for Input {
             .map(|range| self.range(range))
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.selection());
-        self.replace(range, text);
+        self.replace(range, text, cx);
         cx.notify();
     }
 
@@ -281,7 +363,7 @@ impl EntityInputHandler for Input {
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.selection());
         let start = range.start;
-        self.replace(range, text);
+        self.replace(range, text, cx);
         let end = self.cursor;
         if start != end {
             self.marked = Some(start..end);
@@ -345,7 +427,7 @@ impl IntoElement for InputElement {
     }
 }
 
-fn shape(text: &str, width: Pixels, window: &Window) -> Vec<WrappedLine> {
+fn shape(text: &str, spans: &[Span], width: Pixels, window: &Window) -> Vec<WrappedLine> {
     let run = TextRun {
         len: text.len(),
         font: window.text_style().font(),
@@ -354,9 +436,34 @@ fn shape(text: &str, width: Pixels, window: &Window) -> Vec<WrappedLine> {
         underline: None,
         strikethrough: None,
     };
+    let mut runs = Vec::new();
+    let mut offset = 0;
+    for span in spans {
+        if span.bytes.start < offset || span.bytes.end > text.len() {
+            continue;
+        }
+        if span.bytes.start > offset {
+            runs.push(TextRun {
+                len: span.bytes.start - offset,
+                ..run.clone()
+            });
+        }
+        runs.push(TextRun {
+            len: span.bytes.len(),
+            color: rgb(span.color).into(),
+            ..run.clone()
+        });
+        offset = span.bytes.end;
+    }
+    if offset < text.len() || runs.is_empty() {
+        runs.push(TextRun {
+            len: text.len() - offset,
+            ..run
+        });
+    }
     window
         .text_system()
-        .shape_text(text.to_owned().into(), px(14.), &[run], Some(width), None)
+        .shape_text(text.to_owned().into(), px(14.), &runs, Some(width), None)
         .map(|lines| lines.into_iter().collect())
         .unwrap_or_default()
 }
@@ -380,6 +487,7 @@ impl Element for InputElement {
         cx: &mut App,
     ) -> (LayoutId, ()) {
         let text = self.0.read(cx).text.clone();
+        let spans = self.0.read(cx).syntax.clone();
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         let id = window.request_measured_layout(style, move |known, available, window, _| {
@@ -387,7 +495,7 @@ impl Element for InputElement {
                 AvailableSpace::Definite(width) => width,
                 _ => px(400.),
             });
-            let height = shape(&text, width, window)
+            let height = shape(&text, &spans, width, window)
                 .iter()
                 .map(|line| line.size(line_height()).height)
                 .sum::<Pixels>();
@@ -405,7 +513,8 @@ impl Element for InputElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        shape(&self.0.read(cx).text, bounds.size.width, window)
+        let input = self.0.read(cx);
+        shape(&input.text, &input.syntax, bounds.size.width, window)
     }
 
     fn paint(

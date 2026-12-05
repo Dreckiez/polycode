@@ -8,6 +8,7 @@ mod navigation;
 mod panes;
 mod rich_text;
 mod settings;
+mod syntax;
 mod terminal;
 mod updates;
 
