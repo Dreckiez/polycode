@@ -24,6 +24,9 @@ use crate::session_store::{
     self, SessionRecord, SessionSearchHit, SessionSearchOptions, SessionSummary,
 };
 
+#[path = "session_actions.rs"]
+mod session_actions;
+
 actions!(
     polycode,
     [
@@ -225,6 +228,7 @@ pub(super) struct Navigation {
     pub(super) sidebar_open: bool,
     project_menu: bool,
     session_menu: Option<String>,
+    rename: Option<session_actions::Rename>,
     pub(super) projects_state: HashMap<String, ProjectSurfaces>,
     pub(super) search: Option<SearchView>,
     saved_surfaces: BTreeMap<String, SavedSurfaces>,
@@ -249,6 +253,7 @@ impl Navigation {
             sidebar_open: true,
             project_menu: false,
             session_menu: None,
+            rename: None,
             projects_state: HashMap::new(),
             search: None,
             saved_surfaces: BTreeMap::new(),
@@ -525,6 +530,8 @@ impl Navigation {
 
     pub(super) fn close_overlays(&mut self) {
         self.search = None;
+        self.rename = None;
+        self.session_menu = None;
         self.project_menu = false;
         self.session_menu = None;
     }
@@ -1415,7 +1422,12 @@ impl Workspace {
                             .filter(|session| session.pinned)
                             .chain(self.sessions.iter().filter(|session| !session.pinned))
                             .map(|session| {
+                                if let Some(rename) = self.rename_session_row(&session.id, cx) {
+                                    return rename;
+                                }
                                 let id = session.id.clone();
+                                let rename_id = id.clone();
+                                let context_id = id.clone();
                                 let provider = provider_name(&session.harness);
                                 let menu_id = id.clone();
                                 let show_menu = self.nav.session_menu.as_ref() == Some(&id);
@@ -1440,6 +1452,26 @@ impl Workspace {
                                             } else {
                                                 provider.chars().next().unwrap_or('·').to_string()
                                             }),
+                                    )
+                                    .on_key_down(cx.listener(
+                                        move |this, event: &gpui::KeyDownEvent, window, cx| {
+                                            if event.keystroke.key == "f2" {
+                                                this.open_session_rename(&rename_id, window, cx);
+                                                cx.stop_propagation();
+                                            } else if event.keystroke.key == "delete" {
+                                                this.confirm_session_delete(&rename_id, window, cx);
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .tab_stop(true)
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Right,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.nav.session_menu = Some(context_id.clone());
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }),
                                     )
                                     .child(
                                         div()
@@ -1475,6 +1507,8 @@ impl Workspace {
                                     .when(show_menu, |item| {
                                         let pin = session.id.clone();
                                         let archive = session.id.clone();
+                                        let rename = session.id.clone();
+                                        let delete = session.id.clone();
                                         let split = session.id.clone();
                                         item.child(
                                             div()
@@ -1518,6 +1552,18 @@ impl Workspace {
                                                 )
                                                 .when(!busy, |menu| {
                                                     menu.child(
+                                                        control(format!("rename-session-{rename}"))
+                                                            .p_1()
+                                                            .child("Rename")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.open_session_rename(
+                                                                        &rename, window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
                                                         control(format!("archive-{archive}"))
                                                             .p_1()
                                                             .child("Archive")
@@ -1527,6 +1573,19 @@ impl Workspace {
                                                                         archive.clone(),
                                                                         cx,
                                                                     )
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        control(format!("delete-session-{delete}"))
+                                                            .p_1()
+                                                            .text_color(rgb(0xff9090))
+                                                            .child("Delete")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.confirm_session_delete(
+                                                                        &delete, window, cx,
+                                                                    );
                                                                 },
                                                             )),
                                                     )

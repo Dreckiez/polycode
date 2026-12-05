@@ -834,6 +834,10 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &Back, window, cx| {
+                if this.nav.cancel_session_rename() {
+                    cx.notify();
+                    return;
+                }
                 if this.source_control.close_branch_menu() {
                     cx.notify();
                     return;

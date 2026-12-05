@@ -1032,7 +1032,7 @@ fn user_message(prompt: &Prompt) -> Value {
     block
 }
 
-fn session_update(session: &SessionRecord) -> SessionUpsert {
+pub(super) fn session_update(session: &SessionRecord) -> SessionUpsert {
     SessionUpsert {
         id: session.id.clone(),
         cwd: session.cwd.clone(),
