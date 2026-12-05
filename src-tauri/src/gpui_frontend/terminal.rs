@@ -1,23 +1,26 @@
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
+use std::{cell::Cell, rc::Rc};
 
 use super::theme::{self, rgb};
 use alacritty_terminal::{
     event::{Event, EventListener},
     grid::{Dimensions, Scroll},
-    index::{Boundary, Direction, Point as GridPoint},
+    index::{Boundary, Column, Direction, Point as GridPoint},
+    selection::{Selection, SelectionType},
     term::{
         cell::Flags,
         color::Colors,
         point_to_viewport,
         search::{RegexIter, RegexSearch},
-        Config, Term, TermMode,
+        viewport_to_point, Config, Term, TermMode,
     },
     vte::ansi::{Color, CursorShape, NamedColor, Processor, StdSyncHandler},
 };
 use gpui::{
-    canvas, div, prelude::*, Context, ElementId, FocusHandle, FontWeight, KeyDownEvent,
-    MouseButton, Rgba, ScrollWheelEvent, SharedString, Window,
+    canvas, div, prelude::*, Bounds, ClipboardItem, Context, ElementId, FocusHandle, FontWeight,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Rgba,
+    ScrollWheelEvent, SharedString, Window,
 };
 use serde::Deserialize;
 use tauri::{AppHandle, Listener, Manager};
@@ -69,6 +72,17 @@ pub(super) struct Terminal {
     urls: Option<RegexSearch>,
     error: Option<String>,
     title: Option<String>,
+    geometry: Rc<Cell<Option<Geometry>>>,
+    dragged: bool,
+    pressed: Option<Point<Pixels>>,
+    scroll_fraction: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Geometry {
+    bounds: Bounds<Pixels>,
+    column: Pixels,
+    line: Pixels,
 }
 
 impl Terminal {
@@ -182,6 +196,10 @@ impl Terminal {
             urls: RegexSearch::new(r#"https?://[^\s"'<>]+"#).ok(),
             error: None,
             title: None,
+            geometry: Rc::default(),
+            dragged: false,
+            pressed: None,
+            scroll_fraction: 0.,
         }
     }
 
@@ -198,11 +216,29 @@ impl Terminal {
         if key.modifiers.control && key.key == "j" {
             return;
         }
-        if key.modifiers.control && key.modifiers.shift && key.key == "v" {
+        if key.modifiers.control && !key.modifiers.alt && key.key == "c" {
+            if let Some(text) = self
+                .term
+                .selection_to_string()
+                .filter(|text| !text.is_empty())
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.term.selection = None;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if key.modifiers.shift {
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if key.modifiers.control && !key.modifiers.alt && key.key == "v" {
             if let Some(text) = cx
                 .read_from_clipboard()
                 .and_then(|clipboard| clipboard.text())
             {
+                let text = text.replace("\r\n", "\r").replace('\n', "\r");
                 let text = if self.term.mode().contains(TermMode::BRACKETED_PASTE) {
                     format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""))
                 } else {
@@ -212,6 +248,21 @@ impl Terminal {
             }
             cx.stop_propagation();
             return;
+        }
+        if key.modifiers.shift && !key.modifiers.control && !key.modifiers.alt {
+            let scroll = match key.key.as_str() {
+                "pageup" => Some(Scroll::PageUp),
+                "pagedown" => Some(Scroll::PageDown),
+                "home" => Some(Scroll::Top),
+                "end" => Some(Scroll::Bottom),
+                _ => None,
+            };
+            if let Some(scroll) = scroll {
+                self.term.scroll_display(scroll);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
         }
         let bytes = if key.modifiers.control && !key.modifiers.alt {
             match key.key.as_bytes() {
@@ -236,12 +287,90 @@ impl Terminal {
                 "home" => Some(format!("{cursor_prefix}H")),
                 "end" => Some(format!("{cursor_prefix}F")),
                 "delete" => Some("\x1b[3~".into()),
+                "insert" => Some("\x1b[2~".into()),
+                "pageup" => Some("\x1b[5~".into()),
+                "pagedown" => Some("\x1b[6~".into()),
                 _ => key.key_char.clone(),
             }
         };
         if let Some(bytes) = bytes {
+            self.term.selection = None;
             self.write(bytes, cx);
             cx.stop_propagation();
+        }
+    }
+
+    fn grid_position(&self, position: Point<Pixels>) -> Option<(GridPoint, Direction)> {
+        let geometry = self.geometry.get()?;
+        let local = position - geometry.bounds.origin;
+        let x = (f32::from(local.x) / f32::from(geometry.column))
+            .clamp(0., self.size.columns as f32 - 0.01);
+        let y =
+            (f32::from(local.y) / f32::from(geometry.line)).clamp(0., self.size.rows as f32 - 0.01);
+        let at = viewport_to_point(
+            self.term.grid().display_offset(),
+            GridPoint::new(y as usize, Column(x as usize)),
+        );
+        let side = if x.fract() < 0.5 {
+            Direction::Left
+        } else {
+            Direction::Right
+        };
+        Some((at, side))
+    }
+
+    fn select_start(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus.focus(window, cx);
+        self.dragged = event.click_count > 1 || event.modifiers.shift;
+        self.pressed = None;
+        let Some((at, side)) = self.grid_position(event.position) else {
+            return;
+        };
+        if event.modifiers.shift {
+            if let Some(selection) = &mut self.term.selection {
+                selection.update(at, side);
+                self.pressed = Some(event.position);
+                cx.notify();
+                return;
+            }
+        }
+        let mode = if event.modifiers.alt {
+            SelectionType::Block
+        } else {
+            match event.click_count {
+                2 => SelectionType::Semantic,
+                3.. => SelectionType::Lines,
+                _ => SelectionType::Simple,
+            }
+        };
+        self.term.selection = Some(Selection::new(mode, at, side));
+        self.pressed = Some(event.position);
+        cx.notify();
+    }
+
+    fn select_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(origin) = self.pressed else { return };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.pressed = None;
+            return;
+        }
+        if !self.dragged {
+            let distance = event.position - origin;
+            if f32::from(distance.x).abs().max(f32::from(distance.y).abs()) < 3. {
+                return;
+            }
+            self.dragged = true;
+        }
+        if let Some((at, side)) = self.grid_position(event.position) {
+            if let Some(selection) = &mut self.term.selection {
+                selection.update(at, side);
+                cx.notify();
+            }
         }
     }
 }
@@ -270,6 +399,7 @@ impl Render for Terminal {
             .unwrap_or(theme::font_px(7.8))
             .max(gpui::px(1.));
         let viewport = cx.weak_entity();
+        let geometry = self.geometry.clone();
         let old_size = self.size;
         let screen = self.term.renderable_content();
         let cursor = (screen.cursor.shape != CursorShape::Hidden && self.focus.is_focused(window))
@@ -315,6 +445,11 @@ impl Render for Terminal {
                     background: cell.bg,
                     flags: cell.flags & CellPaint::FLAGS,
                     cursor: cursor == Some(at),
+                    selected: screen.selection.is_some_and(|selection| {
+                        selection.contains(at)
+                            || (cell.flags.contains(Flags::WIDE_CHAR)
+                                && selection.contains(GridPoint::new(at.line, at.column + 1)))
+                    }),
                 };
                 let width = if cell.flags.contains(Flags::WIDE_CHAR) {
                     2
@@ -366,6 +501,9 @@ impl Render for Terminal {
                         .when_some(run.link, |element, uri| {
                             element.cursor_pointer().underline().on_click(cx.listener(
                                 move |this, _, _, cx| {
+                                    if this.dragged {
+                                        return;
+                                    }
                                     if let Err(error) =
                                         this.app.opener().open_url(&uri, None::<&str>)
                                     {
@@ -386,16 +524,22 @@ impl Render for Terminal {
             .track_focus(&self.focus)
             .font_family(FONT)
             .text_size(font_size)
-            .on_mouse_down(
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::select_start))
+            .on_mouse_move(cx.listener(Self::select_move))
+            .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
+                cx.listener(|this, _, _, _| this.pressed = None),
             )
             .on_key_down(cx.listener(Self::key_down))
             .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
-                let rows = (f32::from(event.delta.pixel_delta(line_height).y)
-                    / f32::from(line_height)) as i32;
-                this.term.scroll_display(Scroll::Delta(rows));
-                cx.notify();
+                this.scroll_fraction +=
+                    f32::from(event.delta.pixel_delta(line_height).y) / f32::from(line_height);
+                let rows = this.scroll_fraction.trunc() as i32;
+                if rows != 0 {
+                    this.scroll_fraction -= rows as f32;
+                    this.term.scroll_display(Scroll::Delta(rows));
+                    cx.notify();
+                }
                 cx.stop_propagation();
             }))
             .when_some(self.error.clone(), |view, error| {
@@ -409,6 +553,11 @@ impl Render for Terminal {
                     .child(
                         canvas(
                             move |bounds, window, cx| {
+                                geometry.set(Some(Geometry {
+                                    bounds,
+                                    column: advance,
+                                    line: line_height,
+                                }));
                                 let size = Size {
                                     columns: ((f32::from(bounds.size.width) / f32::from(advance))
                                         as usize)
@@ -460,6 +609,7 @@ struct CellPaint {
     background: Color,
     flags: Flags,
     cursor: bool,
+    selected: bool,
 }
 
 impl CellPaint {
@@ -476,6 +626,9 @@ impl CellPaint {
                 surface,
                 Some(resolve_color(Color::Named(NamedColor::Cursor), colors)),
             );
+        }
+        if self.selected {
+            return (rgb(0xebebeb), Some(rgb(0x34466c)));
         }
         let foreground = resolve_color(self.foreground, colors);
         let mut foreground = if self.flags.contains(Flags::DIM) {
