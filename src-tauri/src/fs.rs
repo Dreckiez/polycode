@@ -17,10 +17,10 @@ pub(crate) const MAX_PREVIEW_BYTES: u64 = 25 * 1024 * 1024;
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DirEntry {
-    name: String,
-    path: String,
-    is_dir: bool,
-    ignored: bool,
+    pub(crate) name: String,
+    pub(crate) path: String,
+    pub(crate) is_dir: bool,
+    pub(crate) ignored: bool,
 }
 
 /// Immediate children of `path` (project tree). Folders first, then files.

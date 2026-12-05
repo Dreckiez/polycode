@@ -6,6 +6,8 @@ mod checkpoint;
 mod cursor_store;
 mod file_watch;
 mod fs;
+#[cfg(windows)]
+mod gpui_frontend;
 mod harness;
 mod harness_updates;
 #[cfg(target_os = "macos")]
@@ -159,11 +161,8 @@ fn open_new_window(app: tauri::AppHandle) -> Result<(), String> {
     window::open_new_window(&app)
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
-    #[cfg(windows)]
-    windows::initialize().expect("Failed to initialize Windows process safety");
-    let app = tauri::Builder::default()
+fn backend_builder() -> tauri::Builder<tauri::Wry> {
+    tauri::Builder::default()
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
@@ -173,11 +172,28 @@ pub fn run() {
         .manage(pty::PtyHost::new())
         .manage(window_transfer::WindowTransferState::new())
         .manage(file_watch::FsWatchState::default())
+}
+
+fn initialize_backend(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    harness::reap_orphaned_harness_processes();
+    session_store::init(app.handle())?;
+    reminders::init(app.handle());
+    checkpoint::init(app.handle())?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn run() {
+    windows::initialize().expect("Failed to initialize Windows process safety");
+    gpui_frontend::run().expect("Failed to launch PolyCode");
+}
+
+#[cfg(not(windows))]
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app = backend_builder()
         .setup(|app| {
-            harness::reap_orphaned_harness_processes();
-            session_store::init(app.handle())?;
-            reminders::init(app.handle());
-            checkpoint::init(app.handle())?;
+            initialize_backend(app)?;
             menu::install(app.handle())?;
             #[cfg(target_os = "macos")]
             {

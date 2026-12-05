@@ -37,7 +37,14 @@ trash = "5.2.9"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+alacritty_terminal = "0.26"
+async-channel = "2"
+gpui = { package = "gpui-pre", version = "=0.3.9", default-features = false }
+gpui-windows = { package = "gpui-pre-windows", version = "=0.3.9", default-features = false }
 portable-pty = { version = "0.9", path = "../vendor/portable-pty" }
+semver = "1"
+unicode-segmentation = "1"
+uuid = { version = "1", features = ["v4"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_ToolHelp"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

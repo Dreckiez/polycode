@@ -1,21 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeDevCommand": null,
+    "devUrl": null,
+    "beforeBuildCommand": null,
+    "frontendDist": null
+  },
   "app": {
-    "windows": [
-      {
-        "label": "main",
-        "title": "PolyCode",
-        "width": 1280,
-        "height": 800,
-        "minWidth": 800,
-        "minHeight": 520,
-        "decorations": false,
-        "transparent": true,
-        "backgroundColor": "#171717",
-        "backgroundThrottling": "throttle",
-        "shadow": true
-      }
-    ]
+    "windows": []
   },
   "bundle": {
     "targets": [
@@ -28,6 +20,9 @@
         "installMode": "currentUser",
         "sidebarImage": "icons/installer-sidebar.bmp",
         "installerIcon": "icons/icon.ico"
+      },
+      "webviewInstallMode": {
+        "type": "skip"
       }
     },
     "resources": null
