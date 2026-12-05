@@ -26,6 +26,26 @@ impl Span {
 #[derive(Deserialize)]
 struct Analysis {
     tokens: Vec<Token>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Default)]
+pub(super) struct DocumentAnalysis {
+    pub(super) spans: Vec<Span>,
+    pub(super) diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Diagnostic {
+    from: usize,
+    to: usize,
+    pub(super) message: String,
+}
+
+impl Diagnostic {
+    pub(super) fn range(&self) -> Range<usize> {
+        self.from..self.to
+    }
 }
 
 #[derive(Deserialize)]
@@ -92,6 +112,101 @@ fn to_byte(offsets: Option<&[usize]>, source_len: usize, units: usize) -> usize 
     })
 }
 
+#[derive(Deserialize)]
+pub(super) struct Completion {
+    pub(super) label: String,
+    pub(super) detail: String,
+    pub(super) kind: String,
+    pub(super) from: usize,
+    pub(super) to: usize,
+    pub(super) insert: String,
+    pub(super) cursor: usize,
+}
+
+pub(super) fn completion(
+    path: &str,
+    source: &str,
+    at: usize,
+    explicit: bool,
+    cancelled: Arc<AtomicBool>,
+) -> Result<Vec<Completion>, String> {
+    if cancelled.load(Ordering::Relaxed) || source.len() > 512 * 1024 {
+        return Ok(Vec::new());
+    }
+    let (_runtime, context) = editor_context(source, cancelled)?;
+    let json = context
+        .with(|ctx| -> rquickjs::Result<String> {
+            ctx.eval::<(), _>(include_str!("assets/native-editor.js"))?;
+            let function: Function = ctx.globals().get("monocodeComplete")?;
+            function
+                .call::<_, Promise>((path, source, source[..at].encode_utf16().count(), explicit))?
+                .finish()
+        })
+        .map_err(|error| error.to_string())?;
+    let mut options: Vec<Completion> =
+        serde_json::from_str(&json).map_err(|error| error.to_string())?;
+    let offsets = byte_offsets(source);
+    options.truncate(16);
+    for option in &mut options {
+        option.from = to_byte(offsets.as_deref(), source.len(), option.from);
+        option.to = to_byte(offsets.as_deref(), source.len(), option.to);
+        let offsets = byte_offsets(&option.insert);
+        option.cursor = to_byte(offsets.as_deref(), option.insert.len(), option.cursor);
+    }
+    options.retain(|option| option.from <= at && at <= option.to);
+    Ok(options)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Transformation {
+    pub(super) formatted: String,
+    pub(super) cursor_offset: usize,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Transform {
+    Format,
+    Emmet,
+}
+
+pub(super) fn transform(
+    operation: Transform,
+    path: &str,
+    source: &str,
+    at: usize,
+    cancelled: Arc<AtomicBool>,
+) -> Result<Option<Transformation>, String> {
+    if cancelled.load(Ordering::Relaxed) || source.len() > 512 * 1024 {
+        return Ok(None);
+    }
+    let (name, bundle) = match operation {
+        Transform::Format => ("monocodeFormat", include_str!("assets/native-format.js")),
+        Transform::Emmet => ("monocodeEmmet", include_str!("assets/native-editor.js")),
+    };
+    let (_runtime, context) = editor_context(source, cancelled)?;
+    let json = context
+        .with(|ctx| -> rquickjs::Result<String> {
+            ctx.eval::<(), _>(bundle)?;
+            let function: Function = ctx.globals().get(name)?;
+            function
+                .call::<_, Promise>((path, source, source[..at].encode_utf16().count()))?
+                .finish()
+        })
+        .map_err(|error| error.to_string())?;
+    let mut result: Option<Transformation> =
+        serde_json::from_str(&json).map_err(|error| error.to_string())?;
+    if let Some(result) = &mut result {
+        let offsets = byte_offsets(&result.formatted);
+        result.cursor_offset = to_byte(
+            offsets.as_deref(),
+            result.formatted.len(),
+            result.cursor_offset,
+        );
+    }
+    Ok(result)
+}
+
 pub(super) fn search(
     source: &str,
     query: &str,
@@ -132,8 +247,16 @@ pub(super) fn analyze(
     source: &str,
     cancelled: Arc<AtomicBool>,
 ) -> Result<Vec<Span>, String> {
+    Ok(analyze_document(path, source, cancelled)?.spans)
+}
+
+pub(super) fn analyze_document(
+    path: &str,
+    source: &str,
+    cancelled: Arc<AtomicBool>,
+) -> Result<DocumentAnalysis, String> {
     if source.is_empty() || cancelled.load(Ordering::Relaxed) {
-        return Ok(Vec::new());
+        return Ok(DocumentAnalysis::default());
     }
     let (_runtime, context) = editor_context(source, cancelled)?;
     let json = context
@@ -145,7 +268,7 @@ pub(super) fn analyze(
                 .finish()
         })
         .map_err(|error| error.to_string())?;
-    let analysis: Analysis = serde_json::from_str(&json).map_err(|error| error.to_string())?;
+    let mut analysis: Analysis = serde_json::from_str(&json).map_err(|error| error.to_string())?;
     let offsets = byte_offsets(source);
     let byte = |units: usize| to_byte(offsets.as_deref(), source.len(), units);
     let mut spans = Vec::with_capacity(analysis.tokens.len());
@@ -166,7 +289,17 @@ pub(super) fn analyze(
         end = span.bytes.end;
         true
     });
-    Ok(spans)
+    let diagnostics = &mut analysis.diagnostics;
+    diagnostics.truncate(128);
+    for warning in diagnostics.iter_mut() {
+        warning.from = byte(warning.from);
+        warning.to = byte(warning.to).max(warning.from);
+    }
+    diagnostics.sort_by_key(|warning| warning.from);
+    Ok(DocumentAnalysis {
+        spans,
+        diagnostics: analysis.diagnostics,
+    })
 }
 
 pub(super) fn highlighted(text: String, spans: &[Span]) -> StyledText {

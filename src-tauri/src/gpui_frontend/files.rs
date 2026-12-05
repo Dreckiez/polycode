@@ -709,6 +709,20 @@ impl Workspace {
                     .child(control("editor-reveal").p_1().child("Reveal").on_click(
                         cx.listener(move |this, _, _, cx| this.reveal_file(path.clone(), cx)),
                     ))
+                    .when_some(self.active_editor(), |row, editor| {
+                        row.children(editor.read(cx).editor_message().map(|message| {
+                            div().text_xs().text_color(rgb(0xa1a1a1)).child(message)
+                        }))
+                        .child(
+                            control("editor-format")
+                                .p_1()
+                                .child("Format")
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    editor.read(cx).focus_handle().focus(window, cx);
+                                    editor.update(cx, |editor, cx| editor.format_document(cx));
+                                })),
+                        )
+                    })
                     .when(tab.dirty(cx), |row| {
                         row.child(
                             control("editor-save")
@@ -719,6 +733,47 @@ impl Workspace {
                     }),
             )
             .when_some(self.editor_find_bar(cx), |pane, find| pane.child(find))
+            .when_some(self.active_editor(), |pane, editor| {
+                let problems = editor.read(cx).diagnostics();
+                let count = problems.len();
+                let cursor = editor.read(cx).cursor();
+                let warning = problems
+                    .iter()
+                    .find(|problem| {
+                        problem.range().contains(&cursor) || problem.range().end == cursor
+                    })
+                    .or_else(|| problems.first())
+                    .map(|problem| problem.message.clone());
+                pane.when_some(warning, |pane, warning| {
+                    pane.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(rgb(0x303030))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xff9090))
+                                    .flex_1()
+                                    .truncate()
+                                    .child(warning),
+                            )
+                            .child(
+                                control("editor-next-problem")
+                                    .p_1()
+                                    .child(format!("Next problem ({count})"))
+                                    .on_click(cx.listener(move |_, _, window, cx| {
+                                        editor.read(cx).focus_handle().focus(window, cx);
+                                        editor.update(cx, |editor, cx| editor.next_diagnostic(cx));
+                                    })),
+                            ),
+                    )
+                })
+            })
             .child(match &tab.content {
                 FileContent::Image(image) => {
                     div().flex_1().min_h_0().children(image.iter().cloned())

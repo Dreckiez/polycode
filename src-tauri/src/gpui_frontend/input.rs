@@ -23,6 +23,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::attachments::Paste;
 
+#[path = "input_assist.rs"]
+mod assist;
+
 pub(super) struct Submit;
 
 fn line_height() -> Pixels {
@@ -48,7 +51,9 @@ pub(super) struct Input {
     undo_bytes: usize,
     path: Option<String>,
     syntax: Arc<Vec<Span>>,
+    diagnostics: Arc<Vec<syntax::Diagnostic>>,
     analysis: Option<HighlightJob>,
+    assist: assist::Assist,
 }
 
 struct Shape {
@@ -106,7 +111,9 @@ impl Input {
             undo_bytes: 0,
             path: None,
             syntax: Arc::new(Vec::new()),
+            diagnostics: Arc::default(),
             analysis: None,
+            assist: assist::Assist::default(),
         }
     }
 
@@ -118,8 +125,10 @@ impl Input {
     }
 
     pub(super) fn change_path(&mut self, path: String, cx: &mut Context<Self>) {
+        self.cancel_assist();
         self.path = Some(path);
         self.syntax = Arc::new(Vec::new());
+        self.diagnostics = Arc::default();
         self.shape.borrow_mut().take();
         self.highlight(Duration::ZERO, cx);
         cx.notify();
@@ -150,6 +159,21 @@ impl Input {
         self.cursor
     }
 
+    pub(super) fn diagnostics(&self) -> &[syntax::Diagnostic] {
+        &self.diagnostics
+    }
+
+    pub(super) fn next_diagnostic(&mut self, cx: &mut Context<Self>) {
+        let next = self
+            .diagnostics
+            .iter()
+            .find(|warning| warning.range().start > self.cursor)
+            .or_else(|| self.diagnostics.first());
+        if let Some(next) = next {
+            self.select(next.range(), cx);
+        }
+    }
+
     pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
         self.replace(0..self.text.len(), "", cx);
         cx.notify();
@@ -164,6 +188,7 @@ impl Input {
     }
 
     pub(super) fn select(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        self.cancel_assist();
         self.anchor = range.start;
         self.cursor = range.end;
         self.reveal();
@@ -234,11 +259,13 @@ impl Input {
     }
 
     fn apply_edit(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        self.cancel_assist();
         let start = range.start;
         let old_end = range.end;
         let changed = self.text[range.clone()] != *text;
         if changed {
             self.text.replace_range(range, text);
+            self.diagnostics = Arc::default();
             self.shape.borrow_mut().take();
             self.revision = self.revision.wrapping_add(1);
         }
@@ -278,14 +305,15 @@ impl Input {
             }
             let active = worker_flag.clone();
             let result = executor
-                .spawn(async move { syntax::analyze(&path, &text, active) })
+                .spawn(async move { syntax::analyze_document(&path, &text, active) })
                 .await;
-            let Ok(spans) = result else { return };
+            let Ok(result) = result else { return };
             let _ = input.update(cx, |input, cx| {
                 if worker_flag.load(Ordering::Relaxed) {
                     return;
                 }
-                input.syntax = Arc::new(spans);
+                input.syntax = Arc::new(result.spans);
+                input.diagnostics = Arc::new(result.diagnostics);
                 input.shape.borrow_mut().take();
                 cx.notify();
             });
@@ -434,6 +462,35 @@ impl Input {
         let key = &event.keystroke;
         let shift = key.modifiers.shift;
         let selected = self.selection();
+        if self.path.is_some() && self.marked.is_none() {
+            if !key.modifiers.control
+                && !key.modifiers.alt
+                && !shift
+                && self.handle_completion_key(&key.key, cx)
+            {
+                cx.stop_propagation();
+                return;
+            }
+            if key.key == "space" && key.modifiers.control && !key.modifiers.alt {
+                self.request_completions(true, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if key.key == "f" && shift && key.modifiers.alt && !key.modifiers.control {
+                self.format_document(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if key.key == "tab"
+                && !shift
+                && !key.modifiers.control
+                && !key.modifiers.alt
+                && self.try_emmet(cx)
+            {
+                cx.stop_propagation();
+                return;
+            }
+        }
         if self.submit_on_enter
             && key.key == "enter"
             && !shift
@@ -554,6 +611,7 @@ impl Input {
                 _ => return,
             }
         }
+        self.cancel_assist();
         self.reveal();
         cx.notify();
         cx.stop_propagation();
@@ -648,6 +706,12 @@ impl EntityInputHandler for Input {
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.selection());
         self.replace(range, text, cx);
+        if self.path.is_some()
+            && text.chars().count() == 1
+            && text.starts_with(|ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '.' | '<'))
+        {
+            self.request_completions(false, cx);
+        }
         cx.notify();
     }
 
@@ -701,7 +765,7 @@ impl EntityInputHandler for Input {
 }
 
 impl Render for Input {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .w_full()
             .track_focus(&self.focus)
@@ -711,6 +775,7 @@ impl Render for Input {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     this.focus.focus(window, cx);
+                    this.cancel_assist();
                     let at = this.hit(event.position);
                     this.dragging = true;
                     this.vertical_x = None;
@@ -747,10 +812,19 @@ impl Render for Input {
                 cx.listener(|this, _, _, _| this.dragging = false),
             )
             .child(InputElement(cx.entity()))
+            .children(self.completion_popup(window, cx))
     }
 }
 
 struct InputElement(Entity<Input>);
+
+fn gutter_width(editor: bool) -> Pixels {
+    if editor {
+        super::theme::font_px(46.)
+    } else {
+        px(0.)
+    }
+}
 
 impl IntoElement for InputElement {
     type Element = Self;
@@ -865,6 +939,7 @@ impl Element for InputElement {
         let text = self.0.read(cx).text.clone();
         let spans = self.0.read(cx).syntax.clone();
         let cache = self.0.read(cx).shape.clone();
+        let gutter = gutter_width(self.0.read(cx).path.is_some());
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         let id = window.request_measured_layout(style, move |known, available, window, _| {
@@ -872,7 +947,8 @@ impl Element for InputElement {
                 AvailableSpace::Definite(width) => width,
                 _ => px(400.),
             });
-            let (_, height) = measured_shape(&cache, &text, &spans, width, window);
+            let (_, height) =
+                measured_shape(&cache, &text, &spans, (width - gutter).max(px(1.)), window);
             size(width, height)
         });
         (id, ())
@@ -888,11 +964,12 @@ impl Element for InputElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let input = self.0.read(cx);
+        let gutter = gutter_width(input.path.is_some());
         measured_shape(
             &input.shape,
             &input.text,
             &input.syntax,
-            bounds.size.width,
+            (bounds.size.width - gutter).max(px(1.)),
             window,
         )
         .0
@@ -913,11 +990,57 @@ impl Element for InputElement {
         let focus = input.focus.clone();
         let selection = input.selection();
         let cursor = input.cursor;
+        let diagnostics = input.diagnostics.clone();
+        let gutter = gutter_width(input.path.is_some());
+        let visible = window.content_mask().bounds.intersect(&bounds);
+        let text_bounds = Bounds::new(
+            bounds.origin + point(gutter, px(0.)),
+            size((bounds.size.width - gutter).max(px(1.)), bounds.size.height),
+        );
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.0.clone()), cx);
-        let mut origin = bounds.origin;
+        let mut origin = text_bounds.origin;
         let mut start = 0;
-        for line in lines.iter() {
+        for (index, line) in lines.iter().enumerate() {
             let end = start + line.len();
+            let height = line.size(line_height()).height;
+            if origin.y >= visible.bottom() {
+                break;
+            }
+            if origin.y + height <= visible.top() {
+                origin.y += height;
+                start = end + 1;
+                continue;
+            }
+            if gutter > px(0.) {
+                let label = (index + 1).to_string();
+                let color = if (start..=end).contains(&cursor) {
+                    0xebebeb
+                } else {
+                    0x888888
+                };
+                let run = TextRun {
+                    len: label.len(),
+                    font: window.text_style().font(),
+                    color: rgb(color).into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let number = window.text_system().shape_line(
+                    label.into(),
+                    super::theme::font_px(11.),
+                    &[run],
+                    None,
+                );
+                let _ = number.paint(
+                    point(bounds.origin.x, origin.y),
+                    line_height(),
+                    TextAlign::Right,
+                    Some(gutter - px(10.)),
+                    window,
+                    cx,
+                );
+            }
             let first = selection.start.max(start);
             let last = selection.end.min(end);
             if first < last {
@@ -928,7 +1051,11 @@ impl Element for InputElement {
                     let mut y = from.y;
                     while y <= to.y {
                         let left = if y == from.y { from.x } else { px(0.) };
-                        let right = if y == to.y { to.x } else { bounds.size.width };
+                        let right = if y == to.y {
+                            to.x
+                        } else {
+                            text_bounds.size.width
+                        };
                         window.paint_quad(fill(
                             Bounds::new(
                                 origin + point(left, y),
@@ -944,10 +1071,43 @@ impl Element for InputElement {
                 origin,
                 line_height(),
                 TextAlign::Left,
-                Some(bounds),
+                Some(text_bounds),
                 window,
                 cx,
             );
+            for warning in diagnostics
+                .iter()
+                .take_while(|warning| warning.range().start <= end)
+            {
+                let range = warning.range();
+                if range.end < start {
+                    continue;
+                }
+                let first = range.start.max(start) - start;
+                let last = range.end.min(end) - start;
+                if let (Some(from), Some(to)) = (
+                    line.position_for_index(first, line_height()),
+                    line.position_for_index(last, line_height()),
+                ) {
+                    let mut y = from.y;
+                    while y <= to.y {
+                        let left = if y == from.y { from.x } else { px(0.) };
+                        let right = if y == to.y {
+                            to.x
+                        } else {
+                            text_bounds.size.width
+                        };
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                origin + point(left, y + line_height() - px(2.)),
+                                size((right - left).max(px(3.)), px(1.)),
+                            ),
+                            rgb(0xff9090),
+                        ));
+                        y += line_height();
+                    }
+                }
+            }
             if focus.is_focused(window) && (start..=end).contains(&cursor) {
                 if let Some(caret) = line.position_for_index(cursor - start, line_height()) {
                     window.paint_quad(fill(
@@ -956,10 +1116,10 @@ impl Element for InputElement {
                     ));
                 }
             }
-            origin.y += line.size(line_height()).height;
+            origin.y += height;
             start = end + 1;
         }
         self.0
-            .update(cx, |input, _| input.layout = Some((bounds, lines)));
+            .update(cx, |input, _| input.layout = Some((text_bounds, lines)));
     }
 }
