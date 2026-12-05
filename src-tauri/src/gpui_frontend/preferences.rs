@@ -103,7 +103,7 @@ impl Preferences {
     }
 }
 
-fn project_key(project: &str) -> String {
+pub(super) fn project_key(project: &str) -> String {
     let project = project.trim();
     if project.is_empty() {
         return "~".into();

@@ -323,6 +323,7 @@ impl Workspace {
             .iter()
             .any(|known| known.eq_ignore_ascii_case(&project));
         if self.project != project {
+            self.nav.clear_project_session_controls();
             self.nav
                 .remember_active(&self.project, self.requested_session.as_deref());
             self.switch_project_surfaces(&project);
@@ -859,7 +860,7 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &Back, window, cx| {
-                if this.nav.cancel_session_rename() {
+                if this.nav.cancel_session_rename() || this.nav.close_folder_controls() {
                     cx.notify();
                     return;
                 }

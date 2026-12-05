@@ -26,6 +26,8 @@ use crate::session_store::{
 
 #[path = "session_actions.rs"]
 mod session_actions;
+#[path = "session_folders.rs"]
+mod session_folders;
 
 actions!(
     polycode,
@@ -178,6 +180,7 @@ pub(super) struct SavedLayout {
     selected_note: Option<String>,
     queues: BTreeMap<String, super::queue::Queue>,
     recoveries: BTreeMap<String, super::recovery::Recovery>,
+    session_folders: BTreeMap<String, Vec<session_folders::Folder>>,
     sidebar_open: bool,
 }
 
@@ -239,6 +242,10 @@ pub(super) struct Navigation {
     project_menu: bool,
     session_menu: Option<String>,
     rename: Option<session_actions::Rename>,
+    session_folders: BTreeMap<String, Vec<session_folders::Folder>>,
+    folder_editor: Option<session_folders::Editor>,
+    folder_menu: Option<String>,
+    session_filter: Option<Entity<Input>>,
     pub(super) projects_state: HashMap<String, ProjectSurfaces>,
     pub(super) search: Option<SearchView>,
     saved_surfaces: BTreeMap<String, SavedSurfaces>,
@@ -264,6 +271,10 @@ impl Navigation {
             project_menu: false,
             session_menu: None,
             rename: None,
+            session_folders: BTreeMap::new(),
+            folder_editor: None,
+            folder_menu: None,
+            session_filter: None,
             projects_state: HashMap::new(),
             search: None,
             saved_surfaces: BTreeMap::new(),
@@ -545,6 +556,11 @@ impl Navigation {
         self.project_menu = false;
         self.session_menu = None;
     }
+
+    pub(super) fn clear_project_session_controls(&mut self) {
+        self.close_folder_controls();
+        self.session_filter = None;
+    }
 }
 
 impl Workspace {
@@ -574,6 +590,7 @@ impl Workspace {
         self.nav.project_sessions = layout.project_sessions.into_iter().collect();
         self.nav.sidebar_open = layout.sidebar_open;
         self.nav.saved_surfaces = layout.surfaces;
+        self.nav.session_folders = layout.session_folders;
         for record in layout
             .blank_sessions
             .into_iter()
@@ -733,6 +750,7 @@ impl Workspace {
             selected_note: self.notes.selected.clone(),
             queues,
             recoveries,
+            session_folders: self.nav.session_folders.clone(),
             sidebar_open: self.nav.sidebar_open,
         }
     }
@@ -1444,6 +1462,7 @@ impl Workspace {
                         })),
                 ),
             )
+            .child(self.folder_toolbar(cx))
             .child(
                 div()
                     .id("sessions")
@@ -1451,186 +1470,153 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .children(
-                        self.sessions
-                            .iter()
-                            .filter(|session| session.pinned)
-                            .chain(self.sessions.iter().filter(|session| !session.pinned))
-                            .map(|session| {
-                                if let Some(rename) = self.rename_session_row(&session.id, cx) {
-                                    return rename;
-                                }
-                                let id = session.id.clone();
-                                let rename_id = id.clone();
-                                let context_id = id.clone();
-                                let provider = provider_name(&session.harness);
-                                let menu_id = id.clone();
-                                let show_menu = self.nav.session_menu.as_ref() == Some(&id);
-                                let pinned = session.pinned;
-                                let busy = self.turns.contains_key(&id)
-                                    || self.saving_sessions.contains(&id);
-                                let row = control(format!("sidebar-session-{id}"))
-                                    .w_full()
-                                    .py_1p5()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .when(self.requested_session.as_ref() == Some(&id), |item| {
-                                        item.bg(rgb(0x262626))
-                                    })
-                                    .child(
-                                        div()
-                                            .text_size(super::theme::font_px(11.))
-                                            .text_color(rgb(0x888888))
-                                            .child(if busy {
-                                                "•".into()
-                                            } else {
-                                                provider.chars().next().unwrap_or('·').to_string()
-                                            }),
-                                    )
-                                    .on_key_down(cx.listener(
-                                        move |this, event: &gpui::KeyDownEvent, window, cx| {
-                                            if event.keystroke.key == "f2" {
-                                                this.open_session_rename(&rename_id, window, cx);
-                                                cx.stop_propagation();
-                                            } else if event.keystroke.key == "delete" {
-                                                this.confirm_session_delete(&rename_id, window, cx);
-                                                cx.stop_propagation();
-                                            }
-                                        },
-                                    ))
-                                    .tab_stop(true)
-                                    .on_mouse_down(
-                                        gpui::MouseButton::Right,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.nav.session_menu = Some(context_id.clone());
-                                            cx.stop_propagation();
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(super::theme::font_px(13.))
-                                            .child(session.title.clone()),
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_session(id.clone(), cx)
-                                    }));
-                                div()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .child(row.flex_1().min_w_0())
-                                            .child(
-                                                control(format!("session-menu-{menu_id}"))
-                                                    .p_1()
-                                                    .child("⋯")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.nav.session_menu =
-                                                                (this.nav.session_menu.as_ref()
-                                                                    != Some(&menu_id))
-                                                                .then(|| menu_id.clone());
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                    .when(show_menu, |item| {
-                                        let pin = session.id.clone();
-                                        let archive = session.id.clone();
-                                        let rename = session.id.clone();
-                                        let delete = session.id.clone();
-                                        let split = session.id.clone();
-                                        item.child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .gap_1()
-                                                .px_2()
-                                                .pb_1()
-                                                .text_size(super::theme::font_px(11.))
-                                                .child(self.reminder_controls(&session.id, cx))
-                                                .child(
-                                                    control(format!("split-existing-{split}"))
-                                                        .p_1()
-                                                        .child("Open to the right")
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.split_session(
-                                                                    Some(split.clone()),
-                                                                    Direction::Right,
-                                                                    cx,
-                                                                );
-                                                                this.composer
-                                                                    .read(cx)
-                                                                    .focus_handle()
-                                                                    .focus(window, cx);
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    control(format!("pin-{pin}"))
-                                                        .p_1()
-                                                        .child(if pinned { "Unpin" } else { "Pin" })
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.pin_session(
-                                                                    pin.clone(),
-                                                                    !pinned,
-                                                                    cx,
-                                                                )
-                                                            },
-                                                        )),
-                                                )
-                                                .when(!busy, |menu| {
-                                                    menu.child(
-                                                        control(format!("rename-session-{rename}"))
-                                                            .p_1()
-                                                            .child("Rename")
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.open_session_rename(
-                                                                        &rename, window, cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        control(format!("archive-{archive}"))
-                                                            .p_1()
-                                                            .child("Archive")
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.archive_session(
-                                                                        archive.clone(),
-                                                                        cx,
-                                                                    )
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        control(format!("delete-session-{delete}"))
-                                                            .p_1()
-                                                            .text_color(rgb(0xff9090))
-                                                            .child("Delete")
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.confirm_session_delete(
-                                                                        &delete, window, cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    )
-                                                }),
-                                        )
-                                    })
-                            }),
+                    .children(self.session_folders_view(cx)),
+            )
+    }
+
+    fn sidebar_session(&self, session: &SessionSummary, cx: &mut Context<Self>) -> Div {
+        if let Some(rename) = self.rename_session_row(&session.id, cx) {
+            return rename;
+        }
+        let id = session.id.clone();
+        let rename_id = id.clone();
+        let context_id = id.clone();
+        let provider = provider_name(&session.harness);
+        let menu_id = id.clone();
+        let show_menu = self.nav.session_menu.as_ref() == Some(&id);
+        let pinned = session.pinned;
+        let busy = self.turns.contains_key(&id) || self.saving_sessions.contains(&id);
+        let row = control(format!("sidebar-session-{id}"))
+            .w_full()
+            .py_1p5()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(self.requested_session.as_ref() == Some(&id), |item| {
+                item.bg(rgb(0x262626))
+            })
+            .child(
+                div()
+                    .text_size(super::theme::font_px(11.))
+                    .text_color(rgb(0x888888))
+                    .child(if busy {
+                        "•".into()
+                    } else {
+                        provider.chars().next().unwrap_or('·').to_string()
+                    }),
+            )
+            .on_key_down(
+                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "f2" {
+                        this.open_session_rename(&rename_id, window, cx);
+                        cx.stop_propagation();
+                    } else if event.keystroke.key == "delete" {
+                        this.confirm_session_delete(&rename_id, window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .tab_stop(true)
+            .on_drag(
+                session_folders::SessionDrag::new(session),
+                |drag, _, _, cx| cx.new(|_| drag.clone()),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, _, _, cx| {
+                    this.nav.session_menu = Some(context_id.clone());
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(super::theme::font_px(13.))
+                    .child(session.title.clone()),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.open_session(id.clone(), cx)));
+        div()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(row.flex_1().min_w_0())
+                    .child(
+                        control(format!("session-menu-{menu_id}"))
+                            .p_1()
+                            .child("⋯")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.nav.session_menu = (this.nav.session_menu.as_ref()
+                                    != Some(&menu_id))
+                                .then(|| menu_id.clone());
+                                cx.notify();
+                            })),
                     ),
             )
+            .when(show_menu, |item| {
+                let pin = session.id.clone();
+                let archive = session.id.clone();
+                let rename = session.id.clone();
+                let delete = session.id.clone();
+                let split = session.id.clone();
+                item.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .px_2()
+                        .pb_1()
+                        .text_size(super::theme::font_px(11.))
+                        .child(self.reminder_controls(&session.id, cx))
+                        .child(self.session_folder_choices(&session.id, cx))
+                        .child(
+                            control(format!("split-existing-{split}"))
+                                .p_1()
+                                .child("Open to the right")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.split_session(Some(split.clone()), Direction::Right, cx);
+                                    this.composer.read(cx).focus_handle().focus(window, cx);
+                                })),
+                        )
+                        .child(
+                            control(format!("pin-{pin}"))
+                                .p_1()
+                                .child(if pinned { "Unpin" } else { "Pin" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pin_session(pin.clone(), !pinned, cx)
+                                })),
+                        )
+                        .when(!busy, |menu| {
+                            menu.child(
+                                control(format!("rename-session-{rename}"))
+                                    .p_1()
+                                    .child("Rename")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_session_rename(&rename, window, cx);
+                                    })),
+                            )
+                            .child(
+                                control(format!("archive-{archive}"))
+                                    .p_1()
+                                    .child("Archive")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.archive_session(archive.clone(), cx)
+                                    })),
+                            )
+                            .child(
+                                control(format!("delete-session-{delete}"))
+                                    .p_1()
+                                    .text_color(rgb(0xff9090))
+                                    .child("Delete")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.confirm_session_delete(&delete, window, cx);
+                                    })),
+                            )
+                        }),
+                )
+            })
     }
 
     fn pin_session(&mut self, id: String, pinned: bool, cx: &mut Context<Self>) {

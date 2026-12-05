@@ -198,6 +198,7 @@ impl Workspace {
                     return;
                 }
                 this.sessions.retain(|session| session.id != id);
+                this.nav.prune_session_folder(&id);
                 this.drafts.remove(&id);
                 this.draft_attachments.remove(&id);
                 this.draft_notes.remove(&id);
