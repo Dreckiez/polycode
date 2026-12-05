@@ -742,6 +742,31 @@ impl Workspace {
                     }),
             )
             .when_some(self.editor_find_bar(cx), |pane, find| pane.child(find))
+            .when(matches!(&tab.content, FileContent::Text { .. }), |pane| {
+                pane.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_3()
+                        .py_1()
+                        .text_xs()
+                        .child(
+                            control("stage-editor-hunk")
+                                .p_1()
+                                .child("Stage hunk")
+                                .on_click(cx.listener(|this, _, _, cx| this.editor_hunk(true, cx))),
+                        )
+                        .child(
+                            control("revert-editor-hunk")
+                                .p_1()
+                                .child("Revert hunk")
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.editor_hunk(false, cx)),
+                                ),
+                        ),
+                )
+            })
             .when_some(self.active_editor(), |pane, editor| {
                 let problems = editor.read(cx).diagnostics();
                 let count = problems.len();
@@ -831,6 +856,59 @@ impl Workspace {
             FileContent::Text { input, .. } => Some(input.clone()),
             _ => None,
         }
+    }
+
+    fn editor_hunk(&mut self, stage: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.files.active() else {
+            return;
+        };
+        let Some(editor) = self.active_editor() else {
+            return;
+        };
+        let project = self.project.clone();
+        let root = fs::expand_home(&project);
+        let path = fs::expand_home(&tab.path);
+        let Ok(relative) = path.strip_prefix(root) else {
+            self.error = Some("The file is outside the active Git project".into());
+            cx.notify();
+            return;
+        };
+        let relative = fs::path_to_js(relative);
+        let input = editor.read(cx);
+        let revision = input.revision();
+        let current = input.text().to_owned();
+        let at = input.cursor();
+        let selection = input.selection();
+        if stage {
+            self.stage_editor_hunk(relative, current, at, selection, cx);
+            return;
+        }
+        self.request(
+            move |_| {
+                let diff =
+                    tauri::async_runtime::block_on(fs::git_file_diff(project, relative, false))?;
+                if diff.binary || diff.too_large {
+                    return Err("Only text changes can be reverted one hunk at a time".into());
+                }
+                super::syntax::change_hunk(&diff.original, &current, at, selection, false)?
+                    .ok_or_else(|| "No unstaged change at the editor selection".to_owned())
+            },
+            move |this, reverted, cx| {
+                if this
+                    .active_editor()
+                    .is_none_or(|active| active.entity_id() != editor.entity_id())
+                    || editor.read(cx).revision() != revision
+                {
+                    this.error = Some("The editor changed while preparing the revert".into());
+                    return;
+                }
+                editor.update(cx, |input, cx| {
+                    input.replace_document(&reverted, cx);
+                    cx.notify();
+                });
+            },
+            cx,
+        );
     }
 }
 

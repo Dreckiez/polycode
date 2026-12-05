@@ -32,6 +32,12 @@ enum Operation {
     StageAll,
     UnstageAll,
     StageFile(String, bool),
+    StageHunk {
+        path: String,
+        current: String,
+        cursor: usize,
+        selection: std::ops::Range<usize>,
+    },
     Discard(String),
     Checkout(String, Option<String>),
     CreateBranch(String),
@@ -58,6 +64,32 @@ impl Operation {
             Self::UnstageAll => fs::git_unstage_all(cwd).await,
             Self::StageFile(path, true) => fs::git_unstage_file(cwd, path).await,
             Self::StageFile(path, false) => fs::git_stage_file(cwd, path).await,
+            Self::StageHunk {
+                path,
+                current,
+                cursor,
+                selection,
+            } => {
+                let diff = fs::git_file_diff(cwd.clone(), path.clone(), false).await?;
+                if diff.binary || diff.too_large {
+                    return Err("Only text changes can be staged one hunk at a time".into());
+                }
+                let contents =
+                    super::syntax::change_hunk(&diff.original, &current, cursor, selection, true)?
+                        .ok_or("No unstaged change at the editor selection")?;
+                let latest = fs::git_file_diff(cwd.clone(), path.clone(), false).await?;
+                if latest.original != diff.original || latest.binary || latest.too_large {
+                    return Err("The Git index changed while preparing the hunk. Try again.".into());
+                }
+                let contents = if diff.original.contains("\r\n")
+                    && !diff.original.replace("\r\n", "").contains('\n')
+                {
+                    contents.replace('\n', "\r\n")
+                } else {
+                    contents
+                };
+                fs::git_stage_contents(cwd, path, contents).await
+            }
             Self::Discard(path) => fs::git_discard_file(cwd, path).await,
             Self::Checkout(name, remote) => fs::git_checkout(cwd, name, remote).await.map(|_| ()),
             Self::CreateBranch(name) => fs::git_create_branch(cwd, name).await.map(|_| ()),
@@ -78,6 +110,25 @@ impl SourceControl {
 }
 
 impl Workspace {
+    pub(super) fn stage_editor_hunk(
+        &mut self,
+        path: String,
+        current: String,
+        cursor: usize,
+        selection: std::ops::Range<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.git_operation(
+            Operation::StageHunk {
+                path,
+                current,
+                cursor,
+                selection,
+            },
+            cx,
+        );
+    }
+
     pub(super) fn stage_path(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
         self.git_operation(Operation::StageFile(path, staged), cx);
     }

@@ -226,8 +226,7 @@ impl Input {
                 }
                 match result {
                     Ok(Some(result)) => {
-                        let (old, new) = changed_range(&editor.text, &result.formatted);
-                        editor.replace(old, &result.formatted[new], cx);
+                        editor.replace_document(&result.formatted, cx);
                         editor.select(result.cursor_offset..result.cursor_offset, cx);
                     }
                     _ if operation == Transform::Emmet => editor.indent(false, cx),
@@ -241,6 +240,15 @@ impl Input {
             cancelled,
             _task: task,
         });
+    }
+
+    pub(in crate::gpui_frontend) fn replace_document(
+        &mut self,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let (old, new) = changed_range(&self.text, text);
+        self.replace(old, &text[new], cx);
     }
 }
 

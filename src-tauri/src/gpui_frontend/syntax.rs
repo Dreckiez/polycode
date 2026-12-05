@@ -220,6 +220,39 @@ pub(super) fn transform(
     Ok(result)
 }
 
+pub(super) fn change_hunk(
+    original: &str,
+    current: &str,
+    cursor: usize,
+    selection: Range<usize>,
+    stage: bool,
+) -> Result<Option<String>, String> {
+    if ![cursor, selection.start, selection.end]
+        .into_iter()
+        .all(|offset| current.is_char_boundary(offset))
+    {
+        return Err("The editor selection changed".into());
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let (_runtime, context) = editor_context(current, stop)?;
+    let offset = |at: usize| current[..at].encode_utf16().count();
+    let json = context
+        .with(|ctx| -> rquickjs::Result<String> {
+            ctx.eval::<(), _>(include_str!("assets/native-editor.js"))?;
+            let change: Function = ctx.globals().get("monocodeChunkAction")?;
+            change.call((
+                original,
+                current,
+                offset(cursor),
+                offset(selection.start),
+                offset(selection.end),
+                stage,
+            ))
+        })
+        .map_err(|error| error.to_string())?;
+    serde_json::from_str(&json).map_err(|error| error.to_string())
+}
+
 pub(super) fn search(
     source: &str,
     query: &str,
