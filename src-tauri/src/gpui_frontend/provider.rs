@@ -43,6 +43,13 @@ impl Provider {
         !matches!(self, Self::Fx | Self::Grok)
     }
 
+    pub(super) fn supports_compaction(self) -> bool {
+        matches!(
+            self,
+            Self::Codex | Self::Claude | Self::Pi | Self::Omp | Self::Grok | Self::OpenCode
+        )
+    }
+
     pub(super) fn parse(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|provider| provider.id() == id)
     }
@@ -79,6 +86,7 @@ impl Provider {
 
 pub(super) enum Event {
     Thread(String),
+    TurnStarted(String),
     Text {
         item: String,
         role: &'static str,

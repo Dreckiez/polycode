@@ -37,6 +37,8 @@ pub(super) async fn run(
         args.extend(["--model".into(), model.into()]);
     }
     let effort = session.model_settings["effort"].as_str();
+    let compacting = prompt.compacts_context();
+    let mut compacted = false;
     if let Some(effort) = effort.filter(|effort| *effort != "ultrathink") {
         let effort = if effort == "ultracode" {
             "xhigh"
@@ -90,7 +92,7 @@ pub(super) async fn run(
     ]);
     child.spawn(args, cwd.clone(), session.provider_account_id.as_deref())?;
     child.write(json!({"type":"control_request","request_id":"initialize","request":{"subtype":"initialize"}}))?;
-    if effort == Some("ultrathink") {
+    if effort == Some("ultrathink") && !compacting {
         prompt.text = format!("ultrathink: {}", prompt.text);
     }
     let mut sent = false;
@@ -157,6 +159,7 @@ pub(super) async fn run(
         };
         let kind = event["type"].as_str().unwrap_or_default();
         let subtype = event["subtype"].as_str().unwrap_or_default();
+        compacted |= sent && kind == "system" && subtype == "compact_boundary";
         if !sent
             && ((kind == "system" && matches!(subtype, "init" | "initialized"))
                 || (kind == "control_response" && event["response"]["request_id"] == "initialize"))
@@ -362,6 +365,13 @@ pub(super) async fn run(
                         .or_else(|| event["result"].as_str())
                         .unwrap_or("Claude Code could not complete the turn");
                     return Err(error.to_owned());
+                }
+                if compacting {
+                    return if compacted {
+                        Ok(())
+                    } else {
+                        Err("Claude Code did not confirm context compaction".into())
+                    };
                 }
                 if !assistant_seen {
                     if let Some(text) = event["result"].as_str().filter(|text| !text.is_empty()) {

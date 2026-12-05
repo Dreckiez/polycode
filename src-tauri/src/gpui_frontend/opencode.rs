@@ -1,5 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
+    future::{poll_fn, Future},
+    task::Poll,
     time::Duration,
 };
 
@@ -113,6 +115,37 @@ pub(super) async fn run(
             .to_owned()
     };
     let _ = events.try_send(Ok(Event::Thread(thread.clone())));
+    if prompt.compacts_context() {
+        let (provider, model) = model
+            .split_once('/')
+            .filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
+            .ok_or("Choose an OpenCode model before compacting context")?;
+        let summarize = route("session", &thread, Some("summarize"));
+        let mut request = std::pin::pin!(client.request_with_timeout(
+            "POST",
+            &summarize,
+            Some(json!({"providerID":provider,"modelID":model})),
+            30 * 60_000,
+        ));
+        let mut stopped = std::pin::pin!(async {
+            while let Ok(event) = child.read().await {
+                if matches!(event, Message::Stop) {
+                    return Ok(());
+                }
+                if matches!(event, Message::Ended(_)) {
+                    return Err("OpenCode stopped while compacting context".to_owned());
+                }
+            }
+            Err("The OpenCode connection closed".to_owned())
+        });
+        return poll_fn(move |cx| {
+            if let Poll::Ready(result) = request.as_mut().poll(cx) {
+                return Poll::Ready(result.map(|_| ()));
+            }
+            stopped.as_mut().poll(cx)
+        })
+        .await;
+    }
     child.open_stream(client.url("/event")?, client.headers(false))?;
     if !wait_for_events(&child)
         .with_timeout(Duration::from_secs(10), &executor)
@@ -193,12 +226,22 @@ impl Client {
         path: &str,
         data: Option<Value>,
     ) -> Result<Value, String> {
+        self.request_with_timeout(method, path, data, 10_000).await
+    }
+
+    async fn request_with_timeout(
+        &self,
+        method: &str,
+        path: &str,
+        data: Option<Value>,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
         let response = harness::harness_http(
             self.url(path)?,
             method.into(),
             Some(self.headers(data.is_some())),
             data.map(|body| body.to_string()),
-            Some(10_000),
+            Some(timeout_ms),
         )
         .await?;
         let parsed = serde_json::from_str::<Value>(&response.body).ok();

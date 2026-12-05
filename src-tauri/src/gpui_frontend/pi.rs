@@ -146,6 +146,21 @@ impl Rpc<'_> {
             }
         }
 
+        if prompt.compacts_context() {
+            let executor = self.executor.clone();
+            let result = self
+                .command_inner(json!({"type":"compact"}))
+                .with_timeout(Duration::from_secs(180), &executor)
+                .await
+                .map_err(|_| "Timed out compacting context")??;
+            self.emit(Event::Context {
+                used: result["estimatedTokensAfter"]
+                    .as_i64()
+                    .filter(|used| *used > 0),
+                window: state["model"]["contextWindow"].as_i64(),
+            });
+            return Ok(());
+        }
         let request = self.write_command(prompt.pi().await)?;
         self.prompt_running = true;
         let mut error = None;

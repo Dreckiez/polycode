@@ -127,6 +127,14 @@ pub(super) struct Prompt {
 }
 
 impl Prompt {
+    pub(super) fn compacts_context(&self) -> bool {
+        !self.planning
+            && self.approved_plan.is_none()
+            && self.note.is_none()
+            && self.attachments.is_empty()
+            && self.text.trim().eq_ignore_ascii_case("/compact")
+    }
+
     pub(super) async fn load_note_mentions(&mut self, app: tauri::AppHandle) {
         use tauri::Manager;
         let mut slugs = Vec::new();

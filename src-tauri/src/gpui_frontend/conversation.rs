@@ -30,6 +30,8 @@ pub(super) struct ActiveTurn {
     interrupted: bool,
     pub(super) steering: Vec<QueuedMessage>,
     planning: bool,
+    compacting: bool,
+    provider_turn_id: Option<String>,
     approved_plan: Option<String>,
     journal: super::recovery::Recovery,
     checkpoint_at: Instant,
@@ -94,6 +96,19 @@ impl ActiveTurn {
     fn receive(&mut self, event: provider::Event, cx: &mut Context<Workspace>) {
         match event {
             provider::Event::Thread(id) => self.session.provider_session_id = Some(id),
+            provider::Event::TurnStarted(id) => {
+                if !self.compacting {
+                    if let Some(prompt) = self
+                        .session
+                        .blocks
+                        .as_array_mut()
+                        .and_then(|blocks| blocks.last_mut())
+                    {
+                        prompt["providerTurnId"] = json!(id);
+                    }
+                    self.provider_turn_id = Some(id);
+                }
+            }
             provider::Event::Text {
                 item,
                 role,
@@ -289,7 +304,7 @@ impl Workspace {
             }
             return;
         }
-        if self.can_steer_followup(id, provider, planning) {
+        if !prompt.compacts_context() && self.can_steer_followup(id, provider, planning) {
             let message = QueuedMessage::new(prompt);
             if let Some(turn) = self.turns.get_mut(id) {
                 if turn
@@ -331,6 +346,7 @@ impl Workspace {
                 .is_some_and(|queue| !queue.messages.is_empty())
             && self.turns.get(id).is_some_and(|turn| {
                 !turn.interrupted
+                    && !turn.compacting
                     && turn.planning == planning
                     && turn.approvals.is_empty()
                     && turn.questions.is_empty()
@@ -357,12 +373,29 @@ impl Workspace {
         let Some(provider) = Provider::parse(&session.harness) else {
             return false;
         };
+        let compacting = prompt.compacts_context();
+        if compacting && (!provider.supports_compaction() || session.provider_session_id.is_none())
+        {
+            self.error = Some(
+                if provider.supports_compaction() {
+                    "Start a conversation before compacting its context"
+                } else {
+                    "This provider does not offer context compaction"
+                }
+                .into(),
+            );
+            cx.notify();
+            return false;
+        }
         if provider == Provider::Fx && !prompt.attachments.is_empty() {
             self.error = Some("Remove attachments before sending this message with Hermes".into());
             return false;
         }
         let mut update = session_update(session);
         let journal = super::recovery::Recovery::new(&update);
+        if compacting {
+            update.context_used = None;
+        }
         if let Some(plan_id) = &prompt.approved_plan {
             let plan = update.blocks.as_array_mut().and_then(|blocks| {
                 blocks.iter_mut().find(|block| {
@@ -424,6 +457,8 @@ impl Workspace {
                 interrupted: false,
                 steering: Vec::new(),
                 planning: prompt.planning,
+                compacting,
+                provider_turn_id: None,
                 approved_plan: prompt.approved_plan.clone(),
                 journal,
                 checkpoint_at: Instant::now(),
@@ -509,6 +544,9 @@ impl Workspace {
         }
         if let Some(blocks) = turn.session.blocks.as_array_mut() {
             blocks.extend(turn.output.iter().map(|item| item.block(true)));
+            if turn.compacting && !turn.interrupted {
+                blocks.push(json!({"id":uuid::Uuid::new_v4().to_string(),"role":"status","text":"Context compacted"}));
+            }
             if turn.planning && super::planning::finish(blocks, turn.interrupted) {
                 if let Some(queue) = self.queues.get_mut(id) {
                     queue.paused = true;
@@ -616,8 +654,13 @@ impl Workspace {
             queue.messages.push_back(pending);
             self.error = Some(format!("Follow-up queued. {error}"));
         } else {
+            let provider_turn_id = turn.provider_turn_id.clone();
             let item = turn.item(id.to_owned(), "user");
-            item.user_message = Some(user_message(&pending.prompt));
+            let mut message = user_message(&pending.prompt);
+            if let Some(turn) = provider_turn_id {
+                message["providerTurnId"] = json!(turn);
+            }
+            item.user_message = Some(message);
         }
         self.queue_layout_save(cx);
     }
@@ -635,7 +678,7 @@ impl Workspace {
             .into_iter()
             .collect();
         if turn.output.is_empty() {
-            blocks.push(json!({"role":"status","text":"Working…"}));
+            blocks.push(json!({"role":"status","text":if turn.compacting { "Compacting context…" } else { "Working…" }}));
         } else {
             blocks.extend(turn.output.iter().map(|item| item.block(false)));
         }
@@ -727,8 +770,17 @@ impl Workspace {
             || self.drafts.get(&session.id).is_some_and(|input| {
                 super::planning::split_command(input.read(cx).text().trim()).1
             });
-        let steering = Provider::parse(&session.harness)
-            .is_some_and(|provider| self.can_steer_followup(&session.id, provider, planning));
+        let compacting = !planning
+            && self.drafts.get(&session.id).is_some_and(|input| {
+                input
+                    .read(cx)
+                    .text()
+                    .trim()
+                    .eq_ignore_ascii_case("/compact")
+            });
+        let steering = !compacting
+            && Provider::parse(&session.harness)
+                .is_some_and(|provider| self.can_steer_followup(&session.id, provider, planning));
         if Provider::parse(&session.harness).is_none() {
             return div()
                 .text_sm()
@@ -1091,6 +1143,9 @@ fn user_message(prompt: &Prompt) -> Value {
     }
     if let Some(plan_id) = &prompt.approved_plan {
         block["approvedPlanId"] = json!(plan_id);
+    }
+    if prompt.compacts_context() {
+        block["internal"] = json!(true);
     }
     if let Some(note) = &prompt.note {
         block["noteCard"] =

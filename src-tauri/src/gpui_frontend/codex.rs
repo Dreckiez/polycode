@@ -60,6 +60,7 @@ pub(super) async fn run(
     let mut approvals = Vec::<(Value, Option<Value>)>::new();
     let mut questions = Vec::new();
     let mut started = false;
+    let compacting = prompt.compacts_context();
     let mut thread_id: Option<String> = None;
     let mut turn_id: Option<String> = None;
     let mut steer_requests = HashMap::new();
@@ -215,6 +216,12 @@ pub(super) async fn run(
             if !started {
                 continue;
             }
+            if params["threadId"]
+                .as_str()
+                .is_some_and(|id| thread_id.as_deref() != Some(id))
+            {
+                continue;
+            }
             match method {
                 "serverRequest/resolved" => {
                     let id = &params["requestId"];
@@ -234,6 +241,9 @@ pub(super) async fn run(
                 }
                 "turn/started" => {
                     turn_id = params["turn"]["id"].as_str().map(str::to_owned);
+                    if let Some(id) = &turn_id {
+                        let _ = events.try_send(Ok(Event::TurnStarted(id.clone())));
+                    }
                 }
                 _ => {
                     if let Some(event) = transcript_event(method, params) {
@@ -280,6 +290,13 @@ pub(super) async fn run(
                     .ok_or("Codex did not return a thread ID")?;
                 thread_id = Some(thread.to_owned());
                 let _ = events.try_send(Ok(Event::Thread(thread.to_owned())));
+                if compacting {
+                    write(
+                        json!({"id":3,"method":"thread/compact/start","params":{"threadId":thread}}),
+                    )?;
+                    started = true;
+                    continue;
+                }
                 let mut params = json!({
                     "threadId":thread,"input":prompt.codex(),
                     "approvalPolicy":approval,"approvalsReviewer":reviewer,"sandboxPolicy":{"type":sandbox_type}
@@ -307,6 +324,9 @@ pub(super) async fn run(
             Some(3) => {
                 if turn_id.is_none() {
                     turn_id = message["result"]["turn"]["id"].as_str().map(str::to_owned);
+                    if let Some(id) = &turn_id {
+                        let _ = events.try_send(Ok(Event::TurnStarted(id.clone())));
+                    }
                 }
             }
             _ => {}

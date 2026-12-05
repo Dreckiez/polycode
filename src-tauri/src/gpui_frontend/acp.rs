@@ -245,6 +245,15 @@ impl Acp<'_> {
                 }
             }
         }
+        if prompt.compacts_context() {
+            self.request(
+                "_x.ai/compact_conversation",
+                json!({"sessionId":thread}),
+                true,
+            )
+            .await?;
+            return Ok(());
+        }
         let content = prompt.acp().await;
         self.request(
             "session/prompt",
