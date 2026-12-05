@@ -16,7 +16,7 @@ use super::{
     dock::{self, Dock},
     files::{EditorState, Files},
     input::Input,
-    panes::{Direction, Pane},
+    panes::{Direction, Pane, Surface},
     preferences, Workspace,
 };
 use crate::fs::{self, ProjectFile};
@@ -40,6 +40,10 @@ actions!(
         SaveFile,
         SplitRight,
         SplitDown,
+        FocusLeft,
+        FocusRight,
+        FocusUp,
+        FocusDown,
         Back
     ]
 );
@@ -59,6 +63,10 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-s", SaveFile, Some("PolyCode")),
         KeyBinding::new("ctrl-d", SplitRight, Some("PolyCode")),
         KeyBinding::new("ctrl-shift-d", SplitDown, Some("PolyCode")),
+        KeyBinding::new("ctrl-alt-left", FocusLeft, Some("PolyCode")),
+        KeyBinding::new("ctrl-alt-right", FocusRight, Some("PolyCode")),
+        KeyBinding::new("ctrl-alt-up", FocusUp, Some("PolyCode")),
+        KeyBinding::new("ctrl-alt-down", FocusDown, Some("PolyCode")),
         KeyBinding::new("escape", Back, Some("PolyCode")),
     ]);
 }
@@ -103,6 +111,8 @@ struct SnapshotTab {
     layout: Option<Pane>,
     #[serde(default)]
     editor_panes: Vec<SnapshotEditor>,
+    #[serde(default)]
+    terminal_panes: Vec<SnapshotEditor>,
 }
 
 #[derive(Deserialize)]
@@ -254,7 +264,7 @@ impl Navigation {
             .collect();
         let mut active = None;
         for tab in snapshot.tabs {
-            let layout = tab
+            let mut layout = tab
                 .layout
                 .unwrap_or_else(|| Pane::leaf(tab.focused_id.clone()));
             let mut leaves = Vec::new();
@@ -271,10 +281,11 @@ impl Navigation {
                     .find(|file| !file.cwd.trim().is_empty())
                     .map(|file| &file.cwd)
             });
-            let Some(project) = project else {
+            let Some(project) = project.cloned() else {
                 continue;
             };
-            self.remember_project(project);
+            self.remember_project(&project);
+            let mut surfaces = HashSet::new();
             if !tab.editor_panes.is_empty() {
                 let editor = &mut self
                     .saved_surfaces
@@ -282,6 +293,12 @@ impl Navigation {
                     .or_default()
                     .editor;
                 for pane in tab.editor_panes {
+                    if layout.editor().is_none()
+                        && pane.files.iter().any(|file| file.plain())
+                        && layout.set_surface(&pane.id, Surface::Editor)
+                    {
+                        surfaces.insert(pane.id.clone());
+                    }
                     for file in pane.files.iter().filter(|file| file.plain()) {
                         if !editor.paths.iter().any(|path| path == &file.path) {
                             editor.paths.push(file.path.clone());
@@ -301,20 +318,47 @@ impl Navigation {
                     }
                 }
             }
+            for pane in tab.terminal_panes {
+                let file = pane
+                    .files
+                    .iter()
+                    .filter(|file| file.terminal && !file.cwd.trim().is_empty())
+                    .find(|file| file.id == pane.active_file_id)
+                    .or_else(|| {
+                        pane.files
+                            .iter()
+                            .find(|file| file.terminal && !file.cwd.trim().is_empty())
+                    });
+                if let Some(file) = file {
+                    if layout.set_surface(
+                        &pane.id,
+                        Surface::Terminal {
+                            cwd: file.cwd.clone(),
+                        },
+                    ) {
+                        surfaces.insert(pane.id);
+                    }
+                }
+            }
             let mut seen = std::collections::HashSet::new();
             let Some(layout) = layout.retain(&mut |id| {
-                sessions
-                    .get(id)
-                    .is_some_and(|session| session.cwd == *project)
+                (surfaces.contains(id)
+                    || sessions
+                        .get(id)
+                        .is_some_and(|session| session.cwd == project))
                     && seen.insert(id.to_owned())
                     && self.layout(id).is_none()
             }) else {
                 continue;
             };
-            let focused = if layout.contains(&tab.focused_id) {
+            let Some(first_chat) = layout.first_chat() else {
+                continue;
+            };
+            let focused = if layout.contains(&tab.focused_id) && !surfaces.contains(&tab.focused_id)
+            {
                 tab.focused_id
             } else {
-                layout.first_leaf().to_owned()
+                first_chat.to_owned()
             };
             for id in leaves {
                 if let Some(session) = sessions.get(id.as_str()) {
@@ -439,11 +483,13 @@ impl Navigation {
             .position(|tab| tab.layout.contains(session))?;
         let tab = &mut self.tabs[index];
         if let Some(layout) = tab.layout.clone().retain(&mut |id| id != session) {
-            if !layout.contains(&tab.focused) {
-                tab.focused = layout.first_leaf().to_owned();
+            if let Some(first) = layout.first_chat() {
+                if !layout.contains(&tab.focused) {
+                    tab.focused = first.to_owned();
+                }
+                tab.layout = layout;
+                return Some(tab.focused.clone());
             }
-            tab.layout = layout;
-            return Some(tab.focused.clone());
         }
         let removed = self.tabs.remove(index);
         self.neighbor(index, &removed.project)
@@ -495,8 +541,13 @@ impl Workspace {
             else {
                 return false;
             };
-            if !layout.contains(&tab.focused) {
-                tab.focused = layout.first_leaf().to_owned();
+            let Some(first) = layout.first_chat() else {
+                return false;
+            };
+            let mut chats = Vec::new();
+            layout.chat_ids(&mut chats);
+            if !chats.contains(&tab.focused) {
+                tab.focused = first.to_owned();
             }
             tab.layout = layout;
             !tab.project.trim().is_empty()
@@ -724,6 +775,28 @@ impl Workspace {
     }
 
     pub(super) fn close_pane(&mut self, id: &str, cx: &mut Context<Self>) {
+        let only_chat_tab = self
+            .nav
+            .tabs
+            .iter()
+            .find(|tab| {
+                if !tab.layout.contains(id) {
+                    return false;
+                }
+                let mut chats = Vec::new();
+                tab.layout.chat_ids(&mut chats);
+                chats.len() == 1 && chats[0] == id
+            })
+            .map(|tab| tab.id.clone());
+        if let Some(tab) = only_chat_tab {
+            self.close_workspace_tab(&tab, cx);
+            return;
+        }
+        if self.active_editor_pane() == Some(id) {
+            self.files.close();
+            self.file_focus = false;
+            self.editor_search = None;
+        }
         let next = self.nav.remove_pane(id);
         self.release_idle_pane(id);
         if self.requested_session.as_deref() == Some(id) {
@@ -734,6 +807,7 @@ impl Workspace {
     }
 
     fn release_idle_pane(&mut self, id: &str) {
+        self.terminal_panes.remove(id);
         if !self.turns.contains_key(id) && !self.saving_sessions.contains(id) {
             self.session_cache.remove(id);
             self.transcript_lists.remove(id);
@@ -1573,7 +1647,7 @@ impl Workspace {
     }
 
     pub(super) fn handle_close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_focused_terminal(window, cx) {
+        if self.close_focused_terminal(window, cx) || self.close_focused_terminal_pane(window, cx) {
             return;
         }
         if self.files.visible && self.file_focus {

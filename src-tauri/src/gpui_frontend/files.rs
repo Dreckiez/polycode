@@ -116,6 +116,10 @@ impl Files {
         }
     }
 
+    pub(super) fn show(&mut self) {
+        self.visible = self.active.is_some();
+    }
+
     fn active(&self) -> Option<&FileTab> {
         let path = self.active.as_ref()?;
         self.tabs.iter().find(|tab| &tab.path == path)
@@ -414,6 +418,7 @@ impl Workspace {
         self.files.visible = true;
         self.file_focus = true;
         self.files.active = Some(path.clone());
+        self.ensure_editor_pane();
         self.queue_layout_save(cx);
         self.load_open_file(path, cx);
     }
@@ -545,7 +550,11 @@ impl Workspace {
             {
                 self.open_file(tab.path.clone(), cx);
             } else {
-                self.files.close();
+                if let Some(editor) = self.active_editor_pane().map(str::to_owned) {
+                    self.close_pane(&editor, cx);
+                } else {
+                    self.files.close();
+                }
             }
         }
         self.queue_layout_save(cx);

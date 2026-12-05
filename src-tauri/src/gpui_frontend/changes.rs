@@ -60,7 +60,6 @@ impl Workspace {
     ) {
         self.show_notes = false;
         self.settings_open = false;
-        self.files.close();
         self.nav.close_overlays();
         let cancelled = Arc::new(AtomicBool::new(false));
         self.current_diff = Some(Diff {

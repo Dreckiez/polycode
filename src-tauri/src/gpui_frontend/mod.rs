@@ -32,6 +32,7 @@ mod theme;
 mod updates;
 mod usage;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{atomic::AtomicU64, Arc};
@@ -104,6 +105,7 @@ struct Workspace {
     loading_sessions: HashSet<String>,
     missing_sessions: HashSet<String>,
     sash_drag: Option<panes::SashDrag>,
+    pane_bounds: Rc<RefCell<HashMap<String, gpui::Bounds<gpui::Pixels>>>>,
     layout_ready: bool,
     layout_save: Option<Task<()>>,
     layout_revision: Arc<AtomicU64>,
@@ -135,6 +137,7 @@ struct Workspace {
     model_catalogs: HashMap<models::Key, models::Catalog>,
     usage: HashMap<usage::Key, usage::State>,
     terminal: dock::Dock,
+    terminal_panes: HashMap<String, Entity<terminal::Terminal>>,
     updates: Vec<String>,
     error: Option<String>,
 }
@@ -156,6 +159,7 @@ impl Workspace {
             loading_sessions: HashSet::new(),
             missing_sessions: HashSet::new(),
             sash_drag: None,
+            pane_bounds: Rc::default(),
             layout_ready: false,
             layout_save: None,
             layout_revision: Arc::new(AtomicU64::new(0)),
@@ -187,6 +191,7 @@ impl Workspace {
             model_catalogs: HashMap::new(),
             usage: HashMap::new(),
             terminal: dock::Dock::default(),
+            terminal_panes: HashMap::new(),
             updates: Vec::new(),
             error: None,
         };
@@ -369,15 +374,28 @@ impl Workspace {
         self.settings_open = false;
         self.current_diff = None;
         self.show_notes = false;
-        if !keep_editor {
+        let has_editor = self
+            .nav
+            .layout(&id)
+            .is_some_and(|layout| layout.editor().is_some());
+        if has_editor {
+            self.files.show();
+        } else if !keep_editor {
             self.editor_search = None;
             self.files.close();
         }
         self.focus_pane(&id, cx);
+        if self.files.visible {
+            self.ensure_editor_pane();
+            self.load_active_file(cx);
+        } else if let Some(editor) = self.active_editor_pane().map(str::to_owned) {
+            self.close_pane(&editor, cx);
+        }
         self.file_focus = keep_editor && self.files.visible;
+        self.ensure_terminal_panes(cx);
         let mut ids = Vec::new();
         if let Some(layout) = self.nav.layout(&id) {
-            layout.leaves(&mut ids);
+            layout.chat_ids(&mut ids);
         }
         for id in &ids {
             self.pane_input(id, cx);
@@ -552,7 +570,16 @@ impl Workspace {
                     .when(closable, |header| {
                         header.bg(rgb(if viewed { 0x272727 } else { 0x1d1d1d }))
                     })
-                    .child(div().flex_1().min_w_0().truncate().child(heading))
+                    .child(if closable {
+                        self.pane_handle(id, heading).into_any_element()
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(heading)
+                            .into_any_element()
+                    })
                     .when(viewed, |header| {
                         header
                             .child(
@@ -562,6 +589,14 @@ impl Workspace {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.split_session(None, panes::Direction::Right, cx);
                                         this.composer.read(cx).focus_handle().focus(window, cx);
+                                    })),
+                            )
+                            .child(
+                                control("split-terminal")
+                                    .p_1()
+                                    .child("Terminal pane")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_terminal_pane(window, cx);
                                     })),
                             )
                             .child(
@@ -742,6 +777,18 @@ impl Render for Workspace {
                 this.split_session(None, panes::Direction::Down, cx);
                 this.composer.read(cx).focus_handle().focus(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &navigation::FocusLeft, window, cx| {
+                this.focus_adjacent_pane(panes::Direction::Right, true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &navigation::FocusRight, window, cx| {
+                this.focus_adjacent_pane(panes::Direction::Right, false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &navigation::FocusUp, window, cx| {
+                this.focus_adjacent_pane(panes::Direction::Down, true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &navigation::FocusDown, window, cx| {
+                this.focus_adjacent_pane(panes::Direction::Down, false, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| {
                 this.new_session(cx);
                 this.composer.read(cx).focus_handle().focus(window, cx);
@@ -880,35 +927,10 @@ impl Render for Workspace {
                                     self.settings_view(cx)
                                 } else if self.show_notes {
                                     self.notes_view(cx)
-                                } else if self.files.visible {
-                                    if self.requested_session.is_some() {
-                                        div()
-                                            .size_full()
-                                            .flex()
-                                            .min_w_0()
-                                            .min_h_0()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .min_h_0()
-                                                    .child(self.workspace_panes(cx)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(gpui::relative(0.45))
-                                                    .flex_shrink_0()
-                                                    .min_w_0()
-                                                    .min_h_0()
-                                                    .border_l_1()
-                                                    .border_color(rgb(0x303030))
-                                                    .child(self.files_view(cx)),
-                                            )
-                                    } else {
-                                        self.files_view(cx)
-                                    }
                                 } else if self.current_diff.is_some() {
                                     self.diff_view(cx)
+                                } else if self.files.visible && self.requested_session.is_none() {
+                                    self.files_view(cx)
                                 } else {
                                     self.workspace_panes(cx)
                                 },
