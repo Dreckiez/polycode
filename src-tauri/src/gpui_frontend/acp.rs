@@ -563,6 +563,20 @@ impl Acp<'_> {
                     });
                 }
             }
+        } else if matches!(kind, "plan" | "current_plan") {
+            let rows = update.get("entries").unwrap_or(&update["plan"]);
+            if let Some(tasks) =
+                super::tasks::snapshot("agent-plan", rows, update["description"].as_str())
+            {
+                self.emit(tasks);
+            } else if let Some(plan) = update["text"].as_str() {
+                self.emit(Event::Text {
+                    item: "acp-plan".into(),
+                    role: "plan",
+                    text: plan.to_owned(),
+                    append: false,
+                });
+            }
         } else if kind == "usage_update" {
             self.emit(Event::Context {
                 used: update["used"].as_i64(),

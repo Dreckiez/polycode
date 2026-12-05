@@ -512,6 +512,10 @@ impl Conversation<'_> {
             let item = update["callID"].as_str().unwrap_or(id);
             let tool = update["tool"].as_str().unwrap_or("Tool");
             let state = &update["state"];
+            if let Some(tasks) = super::tasks::from_tool(tool, &state["input"]) {
+                self.emit(tasks);
+                return;
+            }
             let status = match state["status"].as_str() {
                 Some("error") => "failed",
                 Some("completed") => "completed",

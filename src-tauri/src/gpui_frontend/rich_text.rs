@@ -419,6 +419,17 @@ pub(super) fn stored_message(
     }
     let text = block["text"].as_str().unwrap_or_default();
     let role = block["role"].as_str().unwrap_or_default();
+    if role == "tasks" {
+        if let Some(list) = super::tasks::render(&block["taskList"]) {
+            return div()
+                .w_full()
+                .max_w(px(800.))
+                .mx_auto()
+                .px_4()
+                .py_2()
+                .child(list);
+        }
+    }
     let attachments = block["attachments"].as_array();
     let note = &block["noteCard"];
     let note_id = note["id"].as_str();

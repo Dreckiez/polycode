@@ -424,6 +424,10 @@ fn emit_tool(
         return;
     };
     let name = block["name"].as_str().unwrap_or("Tool");
+    if let Some(tasks) = super::tasks::from_tool(name, &block["input"]) {
+        let _ = events.try_send(Ok(tasks));
+        return;
+    }
     let fields = tool_fields(name, &block["input"], "in_progress");
     tools.insert(id.to_owned(), fields.clone());
     let _ = events.try_send(Ok(Event::Tool {

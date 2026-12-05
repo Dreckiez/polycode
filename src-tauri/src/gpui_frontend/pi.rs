@@ -271,6 +271,13 @@ impl Rpc<'_> {
     }
 
     fn tool(&self, frame: &Value, kind: &str) {
+        if let Some(tasks) = frame["toolName"]
+            .as_str()
+            .and_then(|name| super::tasks::from_tool(name, &frame["args"]))
+        {
+            self.emit(tasks);
+            return;
+        }
         let Some(item) = frame["toolCallId"].as_str() else {
             return;
         };

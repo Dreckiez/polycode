@@ -28,6 +28,7 @@ mod rich_text;
 mod settings;
 mod source_control;
 mod syntax;
+mod tasks;
 mod terminal;
 mod theme;
 mod updates;

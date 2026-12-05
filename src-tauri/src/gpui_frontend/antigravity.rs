@@ -142,6 +142,9 @@ pub(super) async fn run(
                             .or_else(|| old.map(|(_, fields)| fields))
                             .unwrap_or(&empty);
                         let done = step["state"] == "DONE";
+                        if let Some(tasks) = super::tasks::from_tool(name, parameters) {
+                            let _ = events.try_send(Ok(tasks));
+                        }
                         let fields = tool_fields(name, parameters, info["output"].as_str(), done);
                         let _ = events.try_send(Ok(Event::Tool {
                             item: format!("agy-tool-{index}"),

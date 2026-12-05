@@ -93,6 +93,7 @@ pub(super) enum Event {
         item: String,
         text: String,
     },
+    Tasks(Value),
     Context {
         used: Option<i64>,
         window: Option<i64>,

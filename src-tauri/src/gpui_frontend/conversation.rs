@@ -36,6 +36,7 @@ struct LiveItem {
     role: &'static str,
     text: String,
     tool: Option<Value>,
+    tasks: Option<Value>,
     user_message: Option<Value>,
 }
 
@@ -69,6 +70,7 @@ impl ActiveTurn {
             role,
             text: String::new(),
             tool: None,
+            tasks: None,
             user_message: None,
         });
         self.output
@@ -118,6 +120,10 @@ impl ActiveTurn {
                 block
                     .text
                     .push_str(&text[..text.floor_char_boundary(remaining)]);
+            }
+            provider::Event::Tasks(tasks) => {
+                let key = tasks["key"].as_str().unwrap_or("tasks").to_owned();
+                self.item(key, "tasks").tasks = Some(tasks);
             }
             provider::Event::Context { used, window } => {
                 if used.is_some() {
@@ -174,6 +180,20 @@ impl LiveItem {
                 tool["detail"] = json!(self.text);
             }
             value["tool"] = tool;
+        }
+        if let Some(mut tasks) = self.tasks.clone() {
+            if finished {
+                if let Some(items) = tasks["items"].as_array_mut() {
+                    for item in items
+                        .iter_mut()
+                        .filter(|item| item["status"] == "in_progress")
+                    {
+                        item["status"] = json!("cancelled");
+                    }
+                }
+            }
+            value["text"] = json!(super::tasks::text(&tasks));
+            value["taskList"] = tasks;
         }
         value
     }
@@ -282,6 +302,7 @@ impl Workspace {
         }
         self.draft_attachments.remove(id);
         self.draft_notes.remove(id);
+        self.draft_plans.remove(id);
         self.composer_options = None;
         composer.update(cx, |input, cx| input.clear(cx));
         self.queue_layout_save(cx);

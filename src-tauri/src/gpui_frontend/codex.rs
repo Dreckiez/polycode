@@ -331,6 +331,11 @@ fn transcript_event(method: &str, params: &Value) -> Option<Event> {
         });
     }
     match method {
+        "turn/plan/updated" => super::tasks::snapshot(
+            params["turnId"].as_str().unwrap_or("codex-tasks"),
+            &params["plan"],
+            params["explanation"].as_str(),
+        ),
         "thread/tokenUsage/updated" => {
             let usage = &params["tokenUsage"];
             Some(Event::Context {
@@ -412,6 +417,31 @@ fn transcript_event(method: &str, params: &Value) -> Option<Event> {
                 }
                 "webSearch" => {
                     json!({"title":item["query"].as_str().unwrap_or("Search"),"status":status,"kind":"search"})
+                }
+                "collabAgentToolCall" => {
+                    let label = match item["tool"].as_str() {
+                        Some("spawnAgent") => "Spawn subagent",
+                        Some("sendInput") => "Message subagent",
+                        Some("wait") => "Wait for subagents",
+                        Some("resumeAgent") => "Resume subagent",
+                        Some("closeAgent") => "Close subagent",
+                        _ => "Subagent",
+                    };
+                    let detail = item
+                        .get("agentsStates")
+                        .or_else(|| item.get("agents_states"))
+                        .and_then(Value::as_object)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|(_, agent)| agent["message"].as_str())
+                        .take(8)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let mut fields = json!({"title": label, "kind": "agent", "status": status});
+                    if !detail.is_empty() {
+                        fields["detail"] = json!(&detail[..detail.floor_char_boundary(4096)]);
+                    }
+                    fields
                 }
                 _ => return None,
             };
