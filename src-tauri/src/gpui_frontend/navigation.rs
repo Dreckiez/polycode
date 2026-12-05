@@ -27,13 +27,15 @@ use crate::session_store::{
 #[path = "session_actions.rs"]
 mod session_actions;
 #[path = "session_folders.rs"]
-mod session_folders;
+pub(super) mod session_folders;
 
 actions!(
     polycode,
     [
         NewTab,
         CloseTab,
+        NextTab,
+        PreviousTab,
         ToggleSidebar,
         ToggleTerminal,
         Search,
@@ -57,6 +59,8 @@ pub(super) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-t", NewTab, Some("PolyCode")),
         KeyBinding::new("ctrl-w", CloseTab, Some("PolyCode")),
+        KeyBinding::new("ctrl-tab", NextTab, Some("PolyCode")),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, Some("PolyCode")),
         KeyBinding::new("ctrl-b", ToggleSidebar, Some("PolyCode")),
         KeyBinding::new("ctrl-j", ToggleTerminal, Some("PolyCode")),
         KeyBinding::new("ctrl-k", Search, Some("PolyCode")),
@@ -91,6 +95,23 @@ struct OpenTab {
     id: String,
     focused: String,
     layout: Pane,
+}
+
+#[derive(Clone)]
+struct TabDrag {
+    id: String,
+    title: String,
+}
+
+impl gpui::Render for TabDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .p_2()
+            .rounded_md()
+            .bg(rgb(0x303030))
+            .text_color(rgb(0xebebeb))
+            .child(self.title.clone())
+    }
 }
 
 #[derive(Deserialize)]
@@ -903,17 +924,125 @@ impl Workspace {
             return;
         };
         let id = session.unwrap_or_else(|| self.create_session());
-        if !self
-            .nav
-            .layout(&current)
-            .is_some_and(|layout| layout.contains(&id))
-        {
-            self.nav.remove_pane(&id);
-            if let Some(layout) = self.nav.layout_mut(&current) {
-                layout.split_at(&current, id.clone(), direction);
-            }
+        self.place_session_pane(&id, &current, direction, false, cx);
+    }
+
+    pub(super) fn place_session_pane(
+        &mut self,
+        id: &str,
+        target: &str,
+        direction: Direction,
+        before: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(destination) = self.nav.tabs.iter().find(|tab| tab.layout.contains(target)) else {
+            return;
+        };
+        if destination.project != self.project {
+            return;
         }
-        self.open_session(id, cx);
+        if self
+            .nav
+            .tabs
+            .iter()
+            .any(|tab| tab.layout.contains(id) && tab.project != self.project)
+        {
+            return;
+        }
+        if destination.layout.contains(id) {
+            self.open_session(id.to_owned(), cx);
+            return;
+        }
+        let destination_id = destination.id.clone();
+        let mut layout = destination.layout.clone();
+        let moved = self
+            .nav
+            .layout(id)
+            .and_then(|source| {
+                let mut chats = Vec::new();
+                source.chat_ids(&mut chats);
+                if chats.len() != 1 {
+                    return None;
+                }
+                // A tab with one chat may also have running terminals and a shared editor.
+                // Carry its other panes into the destination before removing its tab.
+                let source = source.clone();
+                if layout.editor().is_some() {
+                    let editor = source.editor().map(str::to_owned);
+                    source.retain(&mut |leaf| editor.as_deref() != Some(leaf))
+                } else {
+                    Some(source)
+                }
+            })
+            .unwrap_or_else(|| Pane::leaf(id.to_owned()));
+        if !layout.insert_at(target, moved, direction, before) {
+            return;
+        }
+        self.nav.remove_pane(id);
+        if let Some(tab) = self
+            .nav
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == destination_id)
+        {
+            tab.layout = layout;
+            self.open_session(id.to_owned(), cx);
+        }
+    }
+
+    fn reorder_workspace_tab(&mut self, source: &str, target: &str, cx: &mut Context<Self>) {
+        if source == target {
+            return;
+        }
+        let Some(source) = self
+            .nav
+            .tabs
+            .iter()
+            .position(|tab| tab.id == source && tab.project == self.project)
+        else {
+            return;
+        };
+        let Some(target) = self
+            .nav
+            .tabs
+            .iter()
+            .position(|tab| tab.id == target && tab.project == self.project)
+        else {
+            return;
+        };
+        let moved = self.nav.tabs.remove(source);
+        self.nav.tabs.insert(target, moved);
+        self.queue_layout_save(cx);
+        cx.notify();
+    }
+
+    pub(super) fn cycle_workspace_tab(
+        &mut self,
+        previous: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tabs: Vec<_> = self
+            .nav
+            .tabs
+            .iter()
+            .filter(|tab| tab.project == self.project)
+            .collect();
+        if tabs.is_empty() {
+            return;
+        }
+        let current = self
+            .requested_session
+            .as_deref()
+            .and_then(|id| tabs.iter().position(|tab| tab.layout.contains(id)));
+        let target = match current {
+            Some(index) if previous => (index + tabs.len() - 1) % tabs.len(),
+            Some(index) => (index + 1) % tabs.len(),
+            None if previous => tabs.len() - 1,
+            None => 0,
+        };
+        self.open_session(tabs[target].focused.clone(), cx);
+        self.composer.read(cx).focus_handle().focus(window, cx);
     }
 
     fn switch_sidebar(&mut self, sidebar: Sidebar, cx: &mut Context<Self>) {
@@ -1161,6 +1290,7 @@ impl Workspace {
                             .iter()
                             .filter(|tab| tab.project == self.project)
                             .map(|tab| {
+                                let target = tab.id.clone();
                                 let select = tab.focused.clone();
                                 let close = tab.id.clone();
                                 let active = self
@@ -1175,6 +1305,7 @@ impl Workspace {
                                     .map(String::as_str)
                                     .unwrap_or("Session");
                                 div()
+                                    .id(format!("workspace-tab-{}", tab.id))
                                     .flex()
                                     .items_center()
                                     .h(px(32.))
@@ -1183,11 +1314,22 @@ impl Workspace {
                                     .mx_0p5()
                                     .rounded_md()
                                     .when(active, |item| item.bg(rgb(0x282828)))
+                                    .drag_over::<TabDrag>(|style, _, _, _| style.bg(rgb(0x324159)))
+                                    .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+                                        this.reorder_workspace_tab(&drag.id, &target, cx);
+                                    }))
                                     .child(
                                         control(format!("title-tab-{}", tab.id))
                                             .flex_1()
                                             .min_w_0()
                                             .p_1p5()
+                                            .on_drag(
+                                                TabDrag {
+                                                    id: tab.id.clone(),
+                                                    title: title.to_owned(),
+                                                },
+                                                |drag, _, _, cx| cx.new(|_| drag.clone()),
+                                            )
                                             .child(
                                                 div()
                                                     .truncate()

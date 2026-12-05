@@ -25,9 +25,9 @@ pub(super) struct Editor {
 }
 
 #[derive(Clone)]
-pub(super) struct SessionDrag {
-    project: String,
-    session: String,
+pub(in crate::gpui_frontend) struct SessionDrag {
+    pub(in crate::gpui_frontend) project: String,
+    pub(in crate::gpui_frontend) session: String,
     title: String,
 }
 

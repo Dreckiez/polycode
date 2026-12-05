@@ -7,7 +7,13 @@ use gpui::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{control, navigation::project_name, terminal::Terminal, Workspace};
+use super::{
+    control,
+    navigation::{project_name, session_folders::SessionDrag},
+    preferences::project_key,
+    terminal::Terminal,
+    Workspace,
+};
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -187,10 +193,6 @@ impl Pane {
                 }
             }
         }
-    }
-
-    pub(super) fn split_at(&mut self, target: &str, new_id: String, direction: Direction) -> bool {
-        self.insert_at(target, Self::leaf(new_id), direction, false)
     }
 
     pub(super) fn insert_at(
@@ -523,6 +525,8 @@ impl Workspace {
             let bounds = Rc::new(Cell::new(Bounds::default()));
             let measured = bounds.clone();
             let target = id.to_owned();
+            let sidebar_target = target.clone();
+            let sidebar_bounds = bounds.clone();
             let key = target.clone();
             let positions = self.pane_bounds.clone();
             return div().size_full().child(
@@ -546,8 +550,39 @@ impl Workspace {
                     .border_1()
                     .border_color(rgb(0x282828))
                     .drag_over::<PaneDrag>(|style, _, _, _| style.border_color(rgb(0x657e9b)))
+                    .drag_over::<SessionDrag>(|style, _, _, _| style.border_color(rgb(0x657e9b)))
                     .on_drop(cx.listener(move |this, dragged: &PaneDrag, window, cx| {
                         this.move_split_pane(&dragged.id, &target, bounds.get(), window, cx);
+                    }))
+                    .on_drop(cx.listener(move |this, drag: &SessionDrag, window, cx| {
+                        if project_key(&this.project) != drag.project {
+                            return;
+                        }
+                        let bounds = sidebar_bounds.get();
+                        let Some((direction, before)) = drop_edge(bounds, window) else {
+                            return;
+                        };
+                        if this
+                            .nav
+                            .layout(&sidebar_target)
+                            .is_some_and(|layout| layout.contains(&drag.session))
+                        {
+                            this.move_split_pane(
+                                &drag.session,
+                                &sidebar_target,
+                                bounds,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.place_session_pane(
+                                &drag.session,
+                                &sidebar_target,
+                                direction,
+                                before,
+                                cx,
+                            );
+                        }
                     })),
             );
         };
@@ -660,20 +695,10 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if source == target || bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+        if source == target {
             return;
         }
-        let position = window.mouse_position() - bounds.origin;
-        let x = f32::from(position.x) / f32::from(bounds.size.width);
-        let y = f32::from(position.y) / f32::from(bounds.size.height);
-        let Some((_, direction, before)) = [
-            (x, Direction::Right, true),
-            (1. - x, Direction::Right, false),
-            (y, Direction::Down, true),
-            (1. - y, Direction::Down, false),
-        ]
-        .into_iter()
-        .min_by(|left, right| left.0.total_cmp(&right.0)) else {
+        let Some((direction, before)) = drop_edge(bounds, window) else {
             return;
         };
         let Some(layout) = self.nav.layout_mut(target) else {
@@ -794,6 +819,24 @@ impl Workspace {
     }
 }
 
+fn drop_edge(bounds: Bounds<Pixels>, window: &Window) -> Option<(Direction, bool)> {
+    if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+        return None;
+    }
+    let position = window.mouse_position() - bounds.origin;
+    let x = f32::from(position.x) / f32::from(bounds.size.width);
+    let y = f32::from(position.y) / f32::from(bounds.size.height);
+    [
+        (x, Direction::Right, true),
+        (1. - x, Direction::Right, false),
+        (y, Direction::Down, true),
+        (1. - y, Direction::Down, false),
+    ]
+    .into_iter()
+    .min_by(|left, right| left.0.total_cmp(&right.0))
+    .map(|(_, direction, before)| (direction, before))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,8 +865,8 @@ mod tests {
     #[test]
     fn splitting_resizing_and_closing_preserve_the_other_panes() {
         let mut layout = Pane::leaf("a".into());
-        assert!(layout.split_at("a", "b".into(), Direction::Right));
-        assert!(layout.split_at("b", "c".into(), Direction::Down));
+        assert!(layout.insert_at("a", Pane::leaf("b".into()), Direction::Right, false));
+        assert!(layout.insert_at("b", Pane::leaf("c".into()), Direction::Down, false));
         let Pane::Split { id, .. } = &layout else {
             panic!("expected split")
         };

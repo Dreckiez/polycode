@@ -822,6 +822,14 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &CloseTab, window, cx| this.handle_close_tab(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &navigation::NextTab, window, cx| {
+                this.cycle_workspace_tab(false, window, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &navigation::PreviousTab, window, cx| {
+                    this.cycle_workspace_tab(true, window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.nav.sidebar_open = !this.nav.sidebar_open;
                 this.queue_layout_save(cx);
