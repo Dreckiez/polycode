@@ -133,6 +133,7 @@ struct Workspace {
     show_notes: bool,
     beside: bool,
     files: files::Files,
+    file_tab_menu: Option<files::TabMenu>,
     editor_search: Option<editor_search::FindBar>,
     file_focus: bool,
     explorer: explorer::Explorer,
@@ -190,6 +191,7 @@ impl Workspace {
             show_notes: false,
             beside: false,
             files: files::Files::default(),
+            file_tab_menu: None,
             editor_search: None,
             file_focus: false,
             explorer: explorer::Explorer::default(),
@@ -322,6 +324,7 @@ impl Workspace {
     fn open_project(&mut self, project: String, selected: Option<String>, cx: &mut Context<Self>) {
         self.source_control.close_branch_menu();
         self.editor_search = None;
+        self.file_tab_menu = None;
         let known = self
             .nav
             .projects
@@ -871,6 +874,10 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &Back, window, cx| {
+                if this.file_tab_menu.take().is_some() {
+                    cx.notify();
+                    return;
+                }
                 if this.nav.cancel_session_rename() || this.nav.close_folder_controls() {
                     cx.notify();
                     return;
@@ -1001,6 +1008,7 @@ impl Render for Workspace {
                     .children(self.branch_menu(cx))
                     .child(self.footer(cx)),
             )
+            .children(self.file_tab_menu(cx))
             .when_some(self.attachment_preview.clone(), |view, image| {
                 view.child(
                     div()

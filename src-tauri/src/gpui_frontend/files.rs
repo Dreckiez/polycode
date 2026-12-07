@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use super::theme::rgb;
 use gpui::{
-    div, img, point, prelude::*, px, size, Bounds, Context, Div, Entity, ImgResourceLoader,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, PromptLevel, Render, RenderImage,
-    ScrollWheelEvent, Size, Window,
+    anchored, deferred, div, img, point, prelude::*, px, size, Bounds, ClipboardItem, Context, Div,
+    Entity, ImgResourceLoader, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
+    PromptLevel, Render, RenderImage, ScrollWheelEvent, Size, Window,
 };
 use serde::{Deserialize, Serialize};
 
@@ -76,6 +76,14 @@ struct DragFile {
     project: String,
     group: Option<String>,
     path: String,
+}
+
+#[derive(Clone)]
+pub(super) struct TabMenu {
+    project: String,
+    group: Option<String>,
+    path: String,
+    position: Point<Pixels>,
 }
 
 impl Render for DragFile {
@@ -660,11 +668,14 @@ impl Workspace {
         }
     }
 
-    fn move_file_tab(&mut self, dragged: &DragFile, group: Option<&str>, cx: &mut Context<Self>) {
-        if dragged.project != self.project
-            || dragged.group.as_deref() == group
-            || self.files.group(group).is_none()
-        {
+    fn move_file_tab(
+        &mut self,
+        dragged: &DragFile,
+        group: Option<&str>,
+        before: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if dragged.project != self.project || self.files.group(group).is_none() {
             return;
         }
         let visible = self.editor_panes();
@@ -675,11 +686,32 @@ impl Workspace {
         {
             return;
         }
+        if before == Some(dragged.path.as_str()) {
+            return;
+        }
+        let same_group = dragged.group.as_deref() == group;
+        if same_group && before.is_none() {
+            return;
+        }
         if self
             .files
             .group_mut(dragged.group.as_deref())
             .is_some_and(|tabs| tabs.close(&dragged.path))
         {
+            if let Some(tabs) = self.files.group_mut(group) {
+                let mut position = tabs
+                    .paths
+                    .iter()
+                    .position(|path| Some(path.as_str()) == before)
+                    .unwrap_or(tabs.paths.len());
+                if let Some(existing) = tabs.paths.iter().position(|path| path == &dragged.path) {
+                    tabs.paths.remove(existing);
+                    if existing < position {
+                        position -= 1;
+                    }
+                }
+                tabs.paths.insert(position, dragged.path.clone());
+            }
             self.editor_search = None;
             self.select_file(group, dragged.path.clone(), cx);
         }
@@ -822,30 +854,40 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.files.tab(path) else {
+        self.request_close_files(group, vec![path.to_owned()], window, cx);
+    }
+
+    fn request_close_files(
+        &mut self,
+        group: Option<&str>,
+        paths: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
             return;
-        };
-        if self.files.has_save_in_tree(path) {
+        }
+        if paths.iter().any(|path| self.files.has_save_in_tree(path)) {
             self.error = Some("Wait for the file save to finish".into());
             cx.notify();
             return;
         }
-        if !tab.dirty(cx) || self.files.reference_count(path) > 1 {
-            self.close_file(group, path, cx);
+        let edited = self.discarded_file_edits(group, &paths, cx);
+        if edited.is_empty() {
+            self.close_files(group, &paths, cx);
             return;
         }
         let project = self.project.clone();
-        let path = path.to_owned();
         let group = group.map(str::to_owned);
-        let FileContent::Text { input, .. } = &tab.content else {
-            return;
+        let description = if edited.len() == 1 {
+            project_name(&edited[0].0)
+        } else {
+            format!("{} files have unsaved changes.", edited.len())
         };
-        let input = input.clone();
-        let revision = input.read(cx).revision();
         let prompt = window.prompt(
             PromptLevel::Warning,
             "Discard unsaved changes?",
-            Some(&project_name(&path)),
+            Some(&description),
             &["Cancel", "Discard"],
             cx,
         );
@@ -853,13 +895,13 @@ impl Workspace {
             if matches!(prompt.await, Ok(1)) {
                 let _ = this.update(cx, |this, cx| {
                     if this.project == project
-                        && !this.files.has_save_in_tree(&path)
-                        && input.read(cx).revision() == revision
-                        && this.files.tab(&path).is_some_and(|tab| {
-                            matches!(&tab.content, FileContent::Text { input: current, .. } if current == &input)
-                        })
+                        && !paths.iter().any(|path| this.files.has_save_in_tree(path))
+                        && this
+                            .discarded_file_edits(group.as_deref(), &paths, cx)
+                            .iter()
+                            .all(|entry| edited.contains(entry))
                     {
-                        this.close_file(group.as_deref(), &path, cx);
+                        this.close_files(group.as_deref(), &paths, cx);
                     }
                 });
             }
@@ -867,18 +909,53 @@ impl Workspace {
         .detach();
     }
 
-    fn close_file(&mut self, group: Option<&str>, path: &str, cx: &mut Context<Self>) {
-        if !self
-            .files
-            .group_mut(group)
-            .is_some_and(|tabs| tabs.close(path))
-        {
+    fn discarded_file_edits(
+        &self,
+        group: Option<&str>,
+        paths: &[String],
+        cx: &gpui::App,
+    ) -> Vec<(String, Entity<Input>, u64)> {
+        let Some(tabs) = self.files.group(group) else {
+            return Vec::new();
+        };
+        paths
+            .iter()
+            .filter_map(|path| {
+                if !tabs.paths.contains(path) || self.files.reference_count(path) != 1 {
+                    return None;
+                }
+                let tab = self.files.tab(path)?;
+                if tab.dirty(cx) {
+                    if let FileContent::Text { input, .. } = &tab.content {
+                        return Some((path.clone(), input.clone(), input.read(cx).revision()));
+                    }
+                }
+                None
+            })
+            .collect()
+    }
+
+    fn close_files(&mut self, group: Option<&str>, paths: &[String], cx: &mut Context<Self>) {
+        let Some(tabs) = self.files.group_mut(group) else {
             return;
+        };
+        for path in paths {
+            tabs.close(path);
         }
-        if self.files.reference_count(path) == 0 {
-            self.files.tabs.retain(|tab| tab.path != path);
-        }
-        if self.files.active.as_deref() == Some(path) {
+        let unused: HashSet<_> = paths
+            .iter()
+            .filter(|path| self.files.reference_count(path) == 0)
+            .map(String::as_str)
+            .collect();
+        self.files
+            .tabs
+            .retain(|tab| !unused.contains(tab.path.as_str()));
+        if self
+            .files
+            .active
+            .as_ref()
+            .is_some_and(|path| paths.contains(path))
+        {
             self.editor_search = None;
         }
         self.load_active_file(cx);
@@ -894,6 +971,137 @@ impl Workspace {
             self.close_pane(&group, cx);
             self.composer.read(cx).focus_handle().focus(window, cx);
         }
+    }
+
+    pub(super) fn file_tab_menu(&self, cx: &Context<Self>) -> Option<gpui::Deferred> {
+        let menu = self
+            .file_tab_menu
+            .as_ref()
+            .filter(|menu| menu.project == self.project)?;
+        if self.settings_open
+            || self.show_notes
+            || self.current_diff.is_some()
+            || self.nav.search.is_some()
+        {
+            return None;
+        }
+        let tabs = self.files.group(menu.group.as_deref())?;
+        if !tabs.paths.contains(&menu.path) {
+            return None;
+        }
+        let open = menu.path.clone();
+        let reveal = menu.path.clone();
+        let close = menu.clone();
+        let others = menu.clone();
+        let relative = super::explorer::relative_path(&self.project, &menu.path)
+            .unwrap_or_else(|| menu.path.clone());
+        let copy = [
+            ("Copy Path", menu.path.clone()),
+            ("Copy Relative Path", relative),
+            ("Copy File Name", project_name(&menu.path)),
+        ];
+        Some(deferred(
+            anchored().position(menu.position).child(
+                div()
+                    .id("file-tab-menu")
+                    .w(px(195.))
+                    .flex()
+                    .flex_col()
+                    .p_1()
+                    .text_xs()
+                    .bg(rgb(0x232323))
+                    .border_1()
+                    .border_color(rgb(0x444444))
+                    .rounded_md()
+                    .shadow_md()
+                    .occlude()
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.file_tab_menu = None;
+                        cx.notify();
+                    }))
+                    .child(
+                        control("tab-open-externally")
+                            .py_1()
+                            .child("Open in Default App")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.file_tab_menu = None;
+                                if let Err(error) =
+                                    this.backend.opener().open_path(&open, None::<&str>)
+                                {
+                                    this.error = Some(error.to_string());
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        control("tab-reveal-file")
+                            .py_1()
+                            .child("Reveal in File Explorer")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.file_tab_menu = None;
+                                this.reveal_file(reveal.clone(), cx);
+                            })),
+                    )
+                    .child(div().my_1().border_t_1().border_color(rgb(0x444444)))
+                    .children(copy.into_iter().map(|(label, value)| {
+                        control(format!("tab-{label}"))
+                            .py_1()
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                                this.file_tab_menu = None;
+                                cx.notify();
+                            }))
+                    }))
+                    .child(div().my_1().border_t_1().border_color(rgb(0x444444)))
+                    .child(
+                        control("tab-close-file")
+                            .py_1()
+                            .child("Close")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.file_tab_menu = None;
+                                this.request_close_file(
+                                    close.group.as_deref(),
+                                    &close.path,
+                                    window,
+                                    cx,
+                                );
+                                cx.notify();
+                            })),
+                    )
+                    .child(if tabs.paths.len() > 1 {
+                        control("tab-close-other-files")
+                            .py_1()
+                            .child("Close Others")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.file_tab_menu = None;
+                                if let Some(tabs) = this.files.group(others.group.as_deref()) {
+                                    let paths = tabs
+                                        .paths
+                                        .iter()
+                                        .filter(|path| *path != &others.path)
+                                        .cloned()
+                                        .collect();
+                                    this.request_close_files(
+                                        others.group.as_deref(),
+                                        paths,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .px_3()
+                            .py_1()
+                            .text_color(rgb(0x777777))
+                            .child("Close Others")
+                            .into_any_element()
+                    }),
+            ),
+        ))
     }
 
     pub(super) fn save_file(&mut self, cx: &mut Context<Self>) {
@@ -980,7 +1188,7 @@ impl Workspace {
                     .justify_center()
                     .drag_over::<DragFile>(|style, _, _, _| style.bg(rgb(0x324159)))
                     .on_drop(cx.listener(move |this, file: &DragFile, _, cx| {
-                        this.move_file_tab(file, drop.as_deref(), cx);
+                        this.move_file_tab(file, drop.as_deref(), None, cx);
                     }))
                     .child(
                         control("open-file-in-empty-editor")
@@ -1021,7 +1229,7 @@ impl Workspace {
                     .border_color(rgb(0x303030))
                     .drag_over::<DragFile>(|style, _, _, _| style.bg(rgb(0x324159)))
                     .on_drop(cx.listener(move |this, file: &DragFile, _, cx| {
-                        this.move_file_tab(file, tab_drop.as_deref(), cx);
+                        this.move_file_tab(file, tab_drop.as_deref(), None, cx);
                     }))
                     .children(
                         tabs.into_iter()
@@ -1032,6 +1240,10 @@ impl Workspace {
                                 let close = entry.path.clone();
                                 let select_group = group.map(str::to_owned);
                                 let close_group = select_group.clone();
+                                let drop_group = select_group.clone();
+                                let menu_group = select_group.clone();
+                                let target = entry.path.clone();
+                                let menu_path = target.clone();
                                 let active = entry.path == path;
                                 let name = if entry.dirty(cx) {
                                     format!("{} •", project_name(&entry.path))
@@ -1043,6 +1255,31 @@ impl Workspace {
                                     .items_center()
                                     .flex_shrink_0()
                                     .h_full()
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                            this.file_tab_menu = Some(TabMenu {
+                                                project: this.project.clone(),
+                                                group: menu_group.clone(),
+                                                path: menu_path.clone(),
+                                                position: event.position,
+                                            });
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .drag_over::<DragFile>(|style, _, _, _| {
+                                        style.border_l_1().border_color(rgb(0x53769e))
+                                    })
+                                    .on_drop(cx.listener(move |this, file: &DragFile, _, cx| {
+                                        this.move_file_tab(
+                                            file,
+                                            drop_group.as_deref(),
+                                            Some(&target),
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }))
                                     .when(active, |row| row.bg(rgb(0x252525)))
                                     .child(
                                         control(format!("editor-{select}"))

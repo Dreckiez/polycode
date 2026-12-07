@@ -80,6 +80,12 @@ pub(super) fn contains(root: &str, path: &str) -> bool {
     suffix(&root, &path).is_some()
 }
 
+pub(super) fn relative_path(root: &str, path: &str) -> Option<String> {
+    suffix(&normalize(root), &normalize(path))
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+}
+
 pub(super) fn relocated_path(path: &str, old: &str, new: &str) -> Option<String> {
     let old = normalize(old);
     let path = normalize(path);
@@ -429,13 +435,7 @@ impl Workspace {
         let parent_terminal = parent_file.clone();
         let reveal = target.path.clone();
         let copy_path = reveal.clone();
-        let relative = {
-            let root = normalize(&self.project);
-            let path = normalize(&target.path);
-            suffix(&root, &path)
-                .map(str::to_owned)
-                .filter(|path| !path.is_empty())
-        };
+        let relative = relative_path(&self.project, &target.path);
         let rename = target.clone();
         let recycle = target.clone();
         let duplicate = target.clone();
