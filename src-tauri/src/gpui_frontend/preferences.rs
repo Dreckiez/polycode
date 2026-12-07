@@ -33,6 +33,7 @@ pub(super) struct General {
     pub(super) queue_follow_ups: bool,
     pub(super) unified_diff: bool,
     pub(super) changes_as_tree: bool,
+    pub(super) sidebar_order: Vec<super::navigation::Sidebar>,
 }
 
 impl Default for General {
@@ -45,6 +46,7 @@ impl Default for General {
             queue_follow_ups: false,
             unified_diff: false,
             changes_as_tree: false,
+            sidebar_order: super::navigation::Sidebar::DEFAULT_ORDER.to_vec(),
         }
     }
 }

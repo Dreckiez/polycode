@@ -26,6 +26,7 @@ const KEYS: &[&str] = &[
     "polycode.followUpBehavior",
     "polycode.diffViewer",
     "polycode.changesView",
+    "polycode.sidebarTabOrder",
     "polycode.themePreset",
     "polycode.colorScheme",
     "polycode.uiScale",
@@ -204,6 +205,15 @@ fn convert(items: &Items) -> Preferences {
     result.general.queue_follow_ups = text("polycode.followUpBehavior") == Some("queue");
     result.general.unified_diff = text("polycode.diffViewer") == Some("unified");
     result.general.changes_as_tree = text("polycode.changesView") == Some("tree");
+    if let Some(order) =
+        json("polycode.sidebarTabOrder").and_then(|value| value.as_array().cloned())
+    {
+        let order: Vec<_> = order
+            .into_iter()
+            .filter_map(|entry| serde_json::from_value(entry).ok())
+            .collect();
+        result.general.sidebar_order = super::navigation::Sidebar::normalized_order(&order);
+    }
     let appearance = &mut result.appearance;
     if let Some(id) = text("polycode.themePreset")
         .filter(|id| theme::presets().iter().any(|preset| preset.id == *id))

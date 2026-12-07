@@ -193,6 +193,31 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn reorder_sidebar(
+        &mut self,
+        source: super::navigation::Sidebar,
+        target: super::navigation::Sidebar,
+        cx: &mut Context<Self>,
+    ) {
+        if source == target {
+            return;
+        }
+        let mut order =
+            super::navigation::Sidebar::normalized_order(&self.settings.general().sidebar_order);
+        let Some(from) = order.iter().position(|tab| *tab == source) else {
+            return;
+        };
+        let Some(to) = order.iter().position(|tab| *tab == target) else {
+            return;
+        };
+        order.remove(from);
+        order.insert(to, source);
+        self.switch_sidebar(order[0], cx);
+        self.settings.preferences.general.sidebar_order = order;
+        self.save_preferences(cx);
+        cx.notify();
+    }
+
     pub(super) fn prefer_provider(&mut self, provider: Provider, cx: &mut Context<Self>) {
         self.settings.preferences.preferred_provider = Some(provider.id().into());
         self.save_preferences(cx);

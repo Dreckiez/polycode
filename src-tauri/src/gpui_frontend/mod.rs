@@ -789,6 +789,7 @@ impl Render for Workspace {
                 cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
                     this.move_sash(event, cx);
                     this.move_dock_sash(event, window, cx);
+                    this.move_sidebar_sash(event, window, cx);
                 }),
             )
             .on_mouse_up(
@@ -796,6 +797,9 @@ impl Render for Workspace {
                 cx.listener(|this, _, _, cx| {
                     let sash = this.sash_drag.take().is_some();
                     let dock = this.terminal.finish_resize();
+                    if this.nav.sidebar_resize.take().is_some() {
+                        cx.notify();
+                    }
                     if sash || dock {
                         this.queue_layout_save(cx);
                     }

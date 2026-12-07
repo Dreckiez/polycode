@@ -6,7 +6,10 @@ use std::{
 };
 
 use super::theme::rgb;
-use gpui::{actions, div, prelude::*, px, App, Context, Div, Entity, KeyBinding, Window};
+use gpui::{
+    actions, div, prelude::*, px, App, Context, Div, Entity, KeyBinding, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Window,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::Manager;
@@ -88,6 +91,43 @@ pub(super) enum Sidebar {
     Files,
     Changes,
 }
+
+impl Sidebar {
+    pub(super) const DEFAULT_ORDER: [Self; 3] = [Self::Sessions, Self::Files, Self::Changes];
+
+    pub(super) fn normalized_order(order: &[Self]) -> Vec<Self> {
+        let mut tabs = Vec::with_capacity(Self::DEFAULT_ORDER.len());
+        for tab in order.iter().copied().chain(Self::DEFAULT_ORDER) {
+            if !tabs.contains(&tab) {
+                tabs.push(tab);
+            }
+        }
+        tabs
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sessions => "Sessions",
+            Self::Files => "Files",
+            Self::Changes => "Changes",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SidebarTabDrag(Sidebar);
+
+impl gpui::Render for SidebarTabDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .p_2()
+            .rounded_md()
+            .bg(rgb(0x303030))
+            .child(self.0.label())
+    }
+}
+
+const SIDEBAR_WIDTH: f32 = 260.;
 
 #[derive(Clone, Deserialize, Serialize)]
 struct OpenTab {
@@ -263,6 +303,8 @@ pub(super) struct Navigation {
     project_sessions: HashMap<String, String>,
     pub(super) sidebar: Sidebar,
     pub(super) sidebar_open: bool,
+    sidebar_width: Pixels,
+    pub(super) sidebar_resize: Option<(Pixels, Pixels)>,
     project_menu: bool,
     session_menu: Option<String>,
     rename: Option<session_actions::Rename>,
@@ -292,6 +334,8 @@ impl Navigation {
             project_sessions: HashMap::new(),
             sidebar: Sidebar::Sessions,
             sidebar_open: true,
+            sidebar_width: px(SIDEBAR_WIDTH),
+            sidebar_resize: None,
             project_menu: false,
             session_menu: None,
             rename: None,
@@ -1130,7 +1174,7 @@ impl Workspace {
         self.composer.read(cx).focus_handle().focus(window, cx);
     }
 
-    fn switch_sidebar(&mut self, sidebar: Sidebar, cx: &mut Context<Self>) {
+    pub(super) fn switch_sidebar(&mut self, sidebar: Sidebar, cx: &mut Context<Self>) {
         self.nav.sidebar = sidebar;
         if sidebar == Sidebar::Files {
             self.ensure_directory(cx);
@@ -1464,14 +1508,36 @@ impl Workspace {
             )
     }
 
+    pub(super) fn move_sidebar_sash(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((start, width)) = self.nav.sidebar_resize else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.nav.sidebar_resize = None;
+            cx.notify();
+            return;
+        }
+        let maximum = (window.viewport_size().width / 2.)
+            .min(px(560.))
+            .max(px(130.));
+        let width = (width + event.position.x - start).clamp(px(130.), maximum);
+        if self.nav.sidebar_width != width {
+            self.nav.sidebar_width = width;
+            cx.notify();
+        }
+    }
+
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> Div {
-        let tabs = [
-            (Sidebar::Sessions, "Sessions"),
-            (Sidebar::Files, "Files"),
-            (Sidebar::Changes, "Changes"),
-        ];
+        let tabs = Sidebar::normalized_order(&self.settings.general().sidebar_order);
         div()
-            .w(px(248.))
+            .relative()
+            .w(self.nav.sidebar_width)
+            .max_w(gpui::relative(0.5))
             .flex_shrink_0()
             .h_full()
             .flex()
@@ -1488,6 +1554,7 @@ impl Workspace {
                         .child("Sidebar")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.nav.sidebar_open = false;
+                            this.queue_layout_save(cx);
                             cx.notify();
                         })),
                 ),
@@ -1551,8 +1618,8 @@ impl Workspace {
                     .gap_1()
                     .border_b_1()
                     .border_color(rgb(0x2b2b2b))
-                    .children(tabs.into_iter().map(|(tab, label)| {
-                        control(label)
+                    .children(tabs.into_iter().map(|tab| {
+                        control(tab.label())
                             .flex_1()
                             .justify_center()
                             .flex()
@@ -1560,7 +1627,14 @@ impl Workspace {
                             .px_1()
                             .text_size(super::theme::font_px(12.))
                             .when(self.nav.sidebar == tab, |item| item.bg(rgb(0x282828)))
-                            .child(label)
+                            .child(tab.label())
+                            .on_drag(SidebarTabDrag(tab), |drag, _, _, cx| {
+                                cx.new(|_| drag.clone())
+                            })
+                            .drag_over::<SidebarTabDrag>(|style, _, _, _| style.bg(rgb(0x324159)))
+                            .on_drop(cx.listener(move |this, drag: &SidebarTabDrag, _, cx| {
+                                this.reorder_sidebar(drag.0, tab, cx);
+                            }))
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.switch_sidebar(tab, cx)),
                             )
@@ -1575,6 +1649,34 @@ impl Workspace {
                 self.settings.general().live_agents
                     && (self.turns.len() > 1 || !self.finished_turns.is_empty()),
                 |view| view.child(self.working_agents(cx)),
+            )
+            .child(
+                div()
+                    .id("resize-sidebar")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .w(px(4.))
+                    .cursor(gpui::CursorStyle::ResizeLeftRight)
+                    .hover(|sash| sash.bg(rgb(0x444444)))
+                    .when(self.nav.sidebar_resize.is_some(), |sash| {
+                        sash.bg(rgb(0x444444))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            if event.click_count == 2 {
+                                this.nav.sidebar_width = px(SIDEBAR_WIDTH);
+                                this.nav.sidebar_resize = None;
+                            } else {
+                                this.nav.sidebar_resize =
+                                    Some((event.position.x, this.nav.sidebar_width));
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ),
             )
     }
 
