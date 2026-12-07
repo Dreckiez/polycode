@@ -24,6 +24,8 @@ const KEYS: &[&str] = &[
     "polycode.notesEnabled",
     "polycode.liveAgentsEnabled",
     "polycode.followUpBehavior",
+    "polycode.sounds",
+    "polycode.notifications",
     "polycode.diffViewer",
     "polycode.changesView",
     "polycode.sidebarTabOrder",
@@ -203,6 +205,10 @@ fn convert(items: &Items) -> Preferences {
     result.general.notes_enabled = text("polycode.notesEnabled") != Some("0");
     result.general.live_agents = text("polycode.liveAgentsEnabled") != Some("0");
     result.general.queue_follow_ups = text("polycode.followUpBehavior") == Some("queue");
+    if let Some(sounds) = text("polycode.sounds") {
+        result.general.sounds = matches!(sounds, "1" | "true");
+    }
+    result.general.notifications = matches!(text("polycode.notifications"), Some("1" | "true"));
     result.general.unified_diff = text("polycode.diffViewer") == Some("unified");
     result.general.changes_as_tree = text("polycode.changesView") == Some("tree");
     if let Some(order) =

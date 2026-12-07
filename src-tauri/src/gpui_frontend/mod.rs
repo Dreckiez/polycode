@@ -32,6 +32,7 @@ mod reminder_view;
 mod rich_text;
 mod session_review;
 mod settings;
+mod sound;
 mod source_control;
 mod syntax;
 mod tasks;
@@ -738,24 +739,41 @@ impl Workspace {
                                 &cache, &key, block, &cwd, &app, &workspace,
                             ))
                             .children(artifact_reader::cards(&key, block, &workspace))
-                            .when(
-                                notes_enabled && index < committed && block["role"] == "assistant",
-                                |row| {
-                                    let content = block["text"].as_str().unwrap_or_default().trim();
-                                    if content.is_empty() {
-                                        return row;
-                                    }
-                                    let session = session.id.clone();
-                                    let text = content.to_owned();
-                                    let target = workspace.clone();
-                                    row.child(
-                                        div()
-                                            .w_full()
-                                            .max_w(px(800.))
-                                            .mx_auto()
-                                            .flex()
-                                            .justify_end()
-                                            .child(
+                            .when(index < committed && block["role"] == "assistant", |row| {
+                                let content = block["text"].as_str().unwrap_or_default().trim();
+                                if content.is_empty() {
+                                    return row;
+                                }
+                                let session = session.id.clone();
+                                let text = content.to_owned();
+                                let target = workspace.clone();
+                                let copy = text.clone();
+                                let copy_target = workspace.clone();
+                                row.child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(800.))
+                                        .mx_auto()
+                                        .flex()
+                                        .justify_end()
+                                        .child(
+                                            control(format!("copy-reply-{key}"))
+                                                .p_1()
+                                                .text_xs()
+                                                .child("Copy")
+                                                .on_click(move |_, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        gpui::ClipboardItem::new_string(
+                                                            copy.clone(),
+                                                        ),
+                                                    );
+                                                    let _ = copy_target.update(cx, |view, _| {
+                                                        view.play_cue(sound::Cue::Copy);
+                                                    });
+                                                }),
+                                        )
+                                        .when(notes_enabled, |controls| {
+                                            controls.child(
                                                 control(format!("save-note-{key}"))
                                                     .p_1()
                                                     .text_xs()
@@ -769,10 +787,10 @@ impl Workspace {
                                                             )
                                                         });
                                                     }),
-                                            ),
-                                    )
-                                },
-                            ),
+                                            )
+                                        }),
+                                )
+                            }),
                     )
                     .into_any_element();
             }

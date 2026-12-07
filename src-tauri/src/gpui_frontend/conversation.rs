@@ -632,6 +632,7 @@ impl Workspace {
         let Some(mut turn) = self.turns.remove(id) else {
             return;
         };
+        let finished = !turn.interrupted && !turn.compacting;
         if let Some(rewrite) = turn.rewrite.take() {
             if !rewrite.rewound {
                 self.restore_turn_edit(
@@ -716,6 +717,9 @@ impl Workspace {
                 match result {
                     Ok((summary, record)) => {
                         view.recoveries.remove(&id);
+                        if finished {
+                            view.play_cue(super::sound::Cue::Finished);
+                        }
                         if view.requested_session.as_deref() != Some(&id) {
                             view.finished_turns.insert(
                                 id.clone(),

@@ -206,6 +206,7 @@ impl Workspace {
                     cx.listener(|this, _, _, cx| {
                         this.settings.preferences.general.anchor_prompt =
                             !this.settings.general().anchor_prompt;
+                        this.play_cue(super::super::sound::Cue::Toggle);
                         this.save_preferences(cx);
                         cx.notify();
                     }),
@@ -224,6 +225,7 @@ impl Workspace {
                             this.show_notes = false;
                             this.beside = false;
                         }
+                        this.play_cue(super::super::sound::Cue::Toggle);
                         this.save_preferences(cx);
                         cx.notify();
                     }),
@@ -284,10 +286,46 @@ impl Workspace {
                     cx.listener(|this, _, _, cx| {
                         this.settings.preferences.general.live_agents =
                             !this.settings.general().live_agents;
+                        this.play_cue(super::super::sound::Cue::Toggle);
                         this.save_preferences(cx);
                         cx.notify();
                     }),
                 )),
+            )
+            .child(
+                setting(
+                    "Sounds",
+                    "Play short cues for completed turns and interface actions.",
+                )
+                .child(toggle("sounds-enabled", settings.sounds).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.settings.preferences.general.sounds = !this.settings.general().sounds;
+                        if this.settings.general().sounds {
+                            this.play_cue(super::super::sound::Cue::Toggle);
+                        } else {
+                            super::super::sound::stop();
+                        }
+                        this.save_preferences(cx);
+                        cx.notify();
+                    }),
+                )),
+            )
+            .child(
+                setting(
+                    "Notifications",
+                    "Desktop notifications are unavailable on Windows.",
+                )
+                .child(
+                    toggle("notifications-enabled", settings.notifications).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.settings.preferences.general.notifications =
+                                !this.settings.general().notifications;
+                            this.play_cue(super::super::sound::Cue::Toggle);
+                            this.save_preferences(cx);
+                            cx.notify();
+                        },
+                    )),
+                ),
             )
             .child(div().text_lg().child("About"))
             .child(
