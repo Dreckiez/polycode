@@ -167,6 +167,7 @@ impl<'a> Turn<'a> {
             ),
             rewrite: None,
             handoff: None,
+            mention_index: None,
             referenced_notes: Vec::new(),
         }
     }

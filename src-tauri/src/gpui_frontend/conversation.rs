@@ -375,6 +375,7 @@ impl Workspace {
             second_opinion: None,
             rewrite: None,
             handoff: None,
+            mention_index: self.mention_index(id),
             referenced_notes: Vec::new(),
         };
         if prompt.is_empty() {
@@ -1090,21 +1091,25 @@ impl Workspace {
                 |composer| composer.child(self.attachment_chips(&session.id, cx)),
             )
             .child(
-                div()
-                    .id("message-input")
-                    .flex_1()
-                    .min_w_0()
-                    .max_h(px(128.))
-                    .overflow_y_scroll()
-                    .when(session.harness != "fx", |field| {
-                        field.on_drop(cx.listener(
-                            move |this, paths: &gpui::ExternalPaths, _, cx| {
-                                this.drop_attachments(drop_session.clone(), paths, cx);
-                            },
-                        ))
-                    })
-                    .p_2()
-                    .children(self.drafts.get(&session.id).cloned()),
+                self.with_mentions(
+                    div()
+                        .id("message-input")
+                        .flex_1()
+                        .min_w_0()
+                        .max_h(px(128.))
+                        .overflow_y_scroll()
+                        .when(session.harness != "fx", |field| {
+                            field.on_drop(cx.listener(
+                                move |this, paths: &gpui::ExternalPaths, _, cx| {
+                                    this.drop_attachments(drop_session.clone(), paths, cx);
+                                },
+                            ))
+                        })
+                        .p_2()
+                        .children(self.drafts.get(&session.id).cloned()),
+                    &session.id,
+                    cx,
+                ),
             )
             .child(self.composer_toolbar(session, busy, cx).when(
                 !self.attachment_tasks.contains_key(&session.id),

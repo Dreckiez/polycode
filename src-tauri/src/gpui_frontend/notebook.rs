@@ -119,6 +119,7 @@ impl Workspace {
                             }
                         }
                         this.notes.records = records;
+                        this.invalidate_mention_notes();
                         let selected = this
                             .notes
                             .selected
@@ -141,6 +142,7 @@ impl Workspace {
         self.notes.revision = self.notes.revision.wrapping_add(1);
         self.notes.records.retain(|record| record.id != note.id);
         self.notes.records.push(note);
+        self.invalidate_mention_notes();
         self.notes.records.sort_by(|a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
@@ -396,6 +398,7 @@ impl Workspace {
                     Ok(()) => {
                         view.notes.revision = view.notes.revision.wrapping_add(1);
                         view.notes.records.retain(|note| note.id != id);
+                        view.invalidate_mention_notes();
                         view.notes.drafts.remove(&id);
                         view.notes.menu = None;
                         if view.notes.selected.as_ref() == Some(&id) {

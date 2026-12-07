@@ -203,6 +203,7 @@ pub(super) struct Child {
     inbox: Receiver<Message>,
     commands: Sender<Message>,
     provider: Provider,
+    cwd: Option<String>,
     running: bool,
     streaming: bool,
 }
@@ -245,6 +246,7 @@ impl Child {
                 inbox,
                 commands: commands.clone(),
                 provider,
+                cwd: None,
                 running: false,
                 streaming: false,
             },
@@ -271,10 +273,11 @@ impl Child {
             self.id.clone(),
             self.provider.resolve()?,
             args,
-            cwd,
+            cwd.clone(),
             account,
         )?;
         self.running = true;
+        self.cwd = Some(cwd);
         Ok(())
     }
 
@@ -286,6 +289,10 @@ impl Child {
         let mut message = self.inbox.recv().await?;
         if let Message::Steer { prompt, .. } = &mut message {
             prompt.load_note_mentions(self.app.clone()).await;
+            if let Some(cwd) = &self.cwd {
+                super::mentions::expand_files(cwd, &mut prompt.text, prompt.mention_index.take())
+                    .await;
+            }
         }
         Ok(message)
     }
@@ -364,8 +371,9 @@ pub(super) fn start(
             }
             _ => {}
         }
-        prompt.load_note_mentions(child.app.clone()).await;
         let cwd = session.worktree_cwd.as_ref().unwrap_or(&session.cwd);
+        prompt.load_note_mentions(child.app.clone()).await;
+        super::mentions::expand_files(cwd, &mut prompt.text, prompt.mention_index.take()).await;
         if !prompt.compacts_context() && !cwd.is_empty() && cwd != "~" {
             let _ = crate::checkpoint::session_checkpoint_ensure(
                 child.app.state(),

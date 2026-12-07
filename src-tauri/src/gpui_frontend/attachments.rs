@@ -131,6 +131,8 @@ pub(super) struct Prompt {
     #[serde(skip)]
     pub(super) handoff: Option<super::handoff::Brief>,
     #[serde(skip)]
+    pub(super) mention_index: Option<std::sync::Arc<super::mentions::Index>>,
+    #[serde(skip)]
     pub(super) referenced_notes: Vec<super::notebook::Card>,
 }
 

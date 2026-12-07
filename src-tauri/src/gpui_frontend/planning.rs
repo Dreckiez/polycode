@@ -183,6 +183,7 @@ impl Workspace {
             second_opinion: None,
             rewrite: None,
             handoff: None,
+            mention_index: self.mention_index(id),
             referenced_notes: Vec::new(),
         };
         if self.begin_message(id, &prompt, cx) {

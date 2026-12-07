@@ -200,6 +200,7 @@ impl Workspace {
             second_opinion: None,
             rewrite: Some(edit.target.clone()),
             handoff: None,
+            mention_index: self.mention_index(id),
             referenced_notes: Vec::new(),
         };
         if !prompt.is_empty() && self.begin_message(id, &prompt, cx) {

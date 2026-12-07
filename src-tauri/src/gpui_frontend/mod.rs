@@ -17,6 +17,7 @@ mod files;
 mod handoff;
 mod input;
 mod legacy_preferences;
+mod mentions;
 mod models;
 mod navigation;
 mod notebook;
@@ -137,6 +138,7 @@ struct Workspace {
     turn_edits: HashMap<String, edit_turn::Edit>,
     provider_switches: BTreeMap<String, handoff::Pending>,
     turn_action: Option<turn_actions::Picker>,
+    mentions: mentions::State,
     plan_review: Option<planning::Review>,
     attachment_tasks: HashMap<String, usize>,
     attachment_preview: Option<Entity<files::Image>>,
@@ -200,6 +202,7 @@ impl Workspace {
             turn_edits: HashMap::new(),
             provider_switches: BTreeMap::new(),
             turn_action: None,
+            mentions: mentions::State::default(),
             plan_review: None,
             attachment_tasks: HashMap::new(),
             attachment_preview: None,
@@ -349,6 +352,7 @@ impl Workspace {
 
     fn open_project(&mut self, project: String, selected: Option<String>, cx: &mut Context<Self>) {
         self.source_control.close_branch_menu();
+        self.mentions.close();
         self.editor_search = None;
         self.file_tab_menu = None;
         let known = self
@@ -480,12 +484,14 @@ impl Workspace {
             view.send_message(&session, cx)
         })
         .detach();
+        let mention_session = id.clone();
         cx.observe(&input, move |view, input, cx| {
             let text = input.read(cx).text();
             if text != previous {
                 previous = text.to_owned();
                 view.queue_layout_save(cx);
             }
+            view.refresh_mentions(&mention_session, input, cx);
         })
         .detach();
         self.drafts.insert(id, input.clone());
@@ -493,6 +499,9 @@ impl Workspace {
     }
 
     fn focus_pane(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.requested_session.as_deref() != Some(id) {
+            self.mentions.close();
+        }
         self.finished_turns.remove(id);
         self.file_focus = false;
         if self.requested_session.as_deref() != Some(id) {
@@ -956,6 +965,10 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &Back, window, cx| {
+                if !this.settings_open && this.nav.search.is_none() && this.mentions.close() {
+                    cx.notify();
+                    return;
+                }
                 if this.release_update.close_notes() {
                     cx.notify();
                     return;
