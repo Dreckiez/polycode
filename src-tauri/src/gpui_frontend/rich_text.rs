@@ -473,6 +473,37 @@ pub(super) fn stored_message(
     }
     let text = block["text"].as_str().unwrap_or_default();
     let role = block["role"].as_str().unwrap_or_default();
+    let review = &block["secondOpinion"];
+    if role == "user" && review["kind"] != "handoff" {
+        if let (Some(from), Some(to)) = (review["from"].as_str(), review["to"].as_str()) {
+            use super::navigation::provider_name;
+            return row("Second opinion").child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(0x202020))
+                    .child(format!("{} → {}", provider_name(from), provider_name(to)))
+                    .when_some(
+                        review["request"]
+                            .as_str()
+                            .filter(|request| !request.is_empty()),
+                        |view, request| view.child(div().text_sm().child(request.to_owned())),
+                    )
+                    .when_some(
+                        review["files"].as_u64().filter(|files| *files > 0),
+                        |view, files| {
+                            view.child(div().text_xs().child(format!(
+                                "{files} edited {}",
+                                if files == 1 { "file" } else { "files" }
+                            )))
+                        },
+                    ),
+            );
+        }
+    }
     if role == "handoff" {
         let name = |side: &str| {
             block["handoff"][side]

@@ -72,6 +72,14 @@ impl Brief {
         }
     }
 
+    pub(super) fn through_turn(blocks: &[Value], from: &str, to: &str) -> Self {
+        Self {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            text: summarize_blocks(blocks),
+        }
+    }
+
     pub(super) fn divider(&self) -> Value {
         json!({
             "id": uuid::Uuid::new_v4().to_string(),
@@ -193,6 +201,10 @@ fn summarize(session: &SessionRecord) -> String {
     let Some(blocks) = session.blocks.as_array() else {
         return String::new();
     };
+    summarize_blocks(blocks)
+}
+
+fn summarize_blocks(blocks: &[Value]) -> String {
     let mut user: Vec<_> = blocks
         .iter()
         .rev()
@@ -220,6 +232,17 @@ fn summarize(session: &SessionRecord) -> String {
     if !user.is_empty() {
         sections.push(format!("## Session so far\n{}", user.join("\n")));
     }
+    let paths = edited_paths(blocks);
+    if !paths.is_empty() {
+        sections.push(format!("## Files edited\n- {}", paths.join("\n- ")));
+    }
+    if let Some(plan) = last_text("plan") {
+        sections.push(format!("## Plan\n{}", compact(plan, 400)));
+    }
+    sections.join("\n\n").chars().take(1800).collect()
+}
+
+pub(super) fn edited_paths(blocks: &[Value]) -> Vec<String> {
     let mut paths = BTreeSet::new();
     for block in blocks.iter().rev() {
         let tool = &block["tool"];
@@ -236,25 +259,17 @@ fn summarize(session: &SessionRecord) -> String {
             .flatten()
             .filter_map(Value::as_str)
             .chain(tool["preview"]["path"].as_str())
+            .chain(tool["preview"]["fileName"].as_str())
         {
             if paths.len() < 40 {
                 paths.insert(compact(path, 160));
             }
         }
     }
-    if !paths.is_empty() {
-        sections.push(format!(
-            "## Files edited\n- {}",
-            paths.into_iter().collect::<Vec<_>>().join("\n- ")
-        ));
-    }
-    if let Some(plan) = last_text("plan") {
-        sections.push(format!("## Plan\n{}", compact(plan, 400)));
-    }
-    sections.join("\n\n").chars().take(1800).collect()
+    paths.into_iter().collect()
 }
 
-fn compact(text: &str, limit: usize) -> String {
+pub(super) fn compact(text: &str, limit: usize) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")

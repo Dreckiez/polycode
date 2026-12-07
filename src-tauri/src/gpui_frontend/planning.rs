@@ -1,13 +1,26 @@
 use gpui::{div, prelude::*, px, Context, Div, Entity, Window};
 use serde_json::{json, Value};
 
-use super::{attachments::Prompt, control, input::Input, rich_text, theme::rgb, Workspace};
+use super::{
+    attachments::Prompt,
+    control,
+    input::Input,
+    models::{Key, Recent},
+    navigation::provider_name,
+    provider::Provider,
+    rich_text,
+    theme::rgb,
+    Workspace,
+};
 use crate::session_store::SessionRecord;
 
 pub(super) struct Review {
     session: String,
     plan: String,
     input: Entity<Input>,
+    target: Option<Recent>,
+    model: Option<(Key, Entity<Input>)>,
+    choose_provider: bool,
 }
 
 pub(super) fn split_command(text: &str) -> (&str, bool) {
@@ -138,6 +151,9 @@ impl Workspace {
             session: id.into(),
             plan: plan.into(),
             input,
+            target: None,
+            model: None,
+            choose_provider: false,
         });
         cx.notify();
     }
@@ -163,6 +179,8 @@ impl Workspace {
             note: None,
             planning: false,
             approved_plan: Some(review.plan.clone()),
+            build_target: review.target.clone(),
+            second_opinion: None,
             rewrite: None,
             handoff: None,
             referenced_notes: Vec::new(),
@@ -173,6 +191,32 @@ impl Workspace {
             self.queue_layout_save(cx);
             cx.notify();
         }
+    }
+
+    fn choose_plan_provider(
+        &mut self,
+        provider: Provider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(review) = self.plan_review.as_mut() else {
+            return;
+        };
+        let Some(session) = self.session_cache.get(&review.session) else {
+            return;
+        };
+        let account = if session.harness == provider.id() {
+            session.provider_account_id.clone()
+        } else {
+            self.settings.account(&session.cwd, provider.id())
+        };
+        let key = Key::new(provider, account);
+        let input = cx.new(|cx| Input::new(String::new(), cx));
+        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        input.read(cx).focus_handle().focus(window, cx);
+        review.model = Some((key.clone(), input));
+        self.discover_models(key, false, cx);
+        cx.notify();
     }
 
     pub(super) fn plan_controls(
@@ -228,6 +272,52 @@ impl Workspace {
                     )),
             );
         }
+        if let Some((key, input)) = &review.model {
+            let provider = key.provider;
+            let current = review
+                .target
+                .as_ref()
+                .filter(|target| target.harness == provider.id())
+                .map(|target| target.choice.id.as_str())
+                .unwrap_or_default();
+            panel = panel.child(self.model_picker(
+                key,
+                input,
+                current,
+                move |this, choice, cx| {
+                    if let Some(review) = this.plan_review.as_mut() {
+                        review.target = Some(Recent {
+                            harness: provider.id().into(),
+                            choice,
+                        });
+                        review.model = None;
+                        review.choose_provider = false;
+                        cx.notify();
+                    }
+                },
+                cx,
+            ));
+        } else if review.choose_provider {
+            panel = panel.child(div().flex().flex_wrap().gap_1().children(
+                self.settings.available().map(|provider| {
+                    control(format!("plan-build-with-{}", provider.id()))
+                        .p_1()
+                        .text_xs()
+                        .child(provider_name(provider.id()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.choose_plan_provider(provider, window, cx)
+                        }))
+                }),
+            ));
+        }
+        let target = review.target.as_ref().map(|target| {
+            let model = if target.choice.id.is_empty() {
+                "Default model"
+            } else {
+                super::acp::native_model(&target.choice.id)
+            };
+            format!("{} · {model}", provider_name(&target.harness))
+        });
         Some(
             panel.child(
                 div()
@@ -241,6 +331,31 @@ impl Workspace {
                                 cx.notify();
                             })),
                     )
+                    .child(
+                        control("choose-plan-target")
+                            .child(target.unwrap_or_else(|| "Build with…".into()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(review) = this.plan_review.as_mut() {
+                                    review.choose_provider = !review.choose_provider;
+                                    review.model = None;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .when(review.target.is_some(), |row| {
+                        row.child(
+                            control("reset-plan-target")
+                                .child("Use current model")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(review) = this.plan_review.as_mut() {
+                                        review.target = None;
+                                        review.model = None;
+                                        review.choose_provider = false;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    })
                     .when(!edited.trim().is_empty(), |row| {
                         row.child(
                             control("approve-plan-build").child("Build").on_click(

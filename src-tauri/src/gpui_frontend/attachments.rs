@@ -122,6 +122,10 @@ pub(super) struct Prompt {
     pub(super) planning: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) approved_plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) build_target: Option<super::models::Recent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) second_opinion: Option<Value>,
     #[serde(skip)]
     pub(super) rewrite: Option<super::edit_turn::Target>,
     #[serde(skip)]

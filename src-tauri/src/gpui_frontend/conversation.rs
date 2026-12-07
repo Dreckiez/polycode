@@ -367,6 +367,8 @@ impl Workspace {
             note: self.draft_notes.get(id).cloned(),
             planning,
             approved_plan: None,
+            build_target: None,
+            second_opinion: None,
             rewrite: None,
             handoff: None,
             referenced_notes: Vec::new(),
@@ -458,7 +460,27 @@ impl Workspace {
             cx.notify();
             return false;
         }
-        let pending = self.pending_switch(session).cloned();
+        let pending = if let Some(target) = &prompt.build_target {
+            if !self
+                .settings
+                .available()
+                .any(|provider| provider.id() == target.harness)
+            {
+                self.error = Some(format!(
+                    "{} is no longer available.",
+                    provider_name(&target.harness)
+                ));
+                cx.notify();
+                return false;
+            }
+            (target.harness != session.harness).then(|| super::handoff::Pending {
+                origin: super::handoff::Origin::session(session),
+                harness: target.harness.clone(),
+                choice: target.choice.clone(),
+            })
+        } else {
+            self.pending_switch(session).cloned()
+        };
         let harness = pending
             .as_ref()
             .map_or(session.harness.as_str(), |pending| pending.harness.as_str());
@@ -511,8 +533,14 @@ impl Workspace {
                 .filter(|account| account != "default");
             pending.apply(&mut update, account);
             outbound.handoff = Some(super::handoff::Brief::new(session, provider.id()));
-        } else if !compacting && prompt.rewrite.is_none() {
-            outbound.handoff = super::handoff::Brief::unfinished(session);
+        } else {
+            if let Some(target) = &prompt.build_target {
+                update.model.clone_from(&target.choice.id);
+                update.model_settings = json!(target.choice.settings);
+            }
+            if !compacting && prompt.rewrite.is_none() {
+                outbound.handoff = super::handoff::Brief::unfinished(session);
+            }
         }
         let mut journal = super::recovery::Recovery::new(&update);
         if let Some(pending) = &pending {
@@ -546,7 +574,7 @@ impl Workspace {
             }
             plan["plan"]["status"] = json!("building");
         }
-        if session.blocks.as_array().is_some_and(Vec::is_empty) {
+        if session.blocks.as_array().is_some_and(Vec::is_empty) && prompt.second_opinion.is_none() {
             let title = if prompt.text.is_empty() {
                 prompt
                     .note
@@ -574,17 +602,19 @@ impl Workspace {
             Some(Rewrite {
                 prompt: prompt.clone(),
                 target: target.clone(),
-                message: user_message(prompt),
+                message: user_message(&update, prompt),
                 rewound: false,
             })
         } else {
             append_user_message(&mut update, prompt);
             None
         };
-        let recent = pending.as_ref().map_or_else(
-            || Choice::session(session),
-            |pending| pending.choice.clone(),
-        );
+        let recent = prompt
+            .build_target
+            .as_ref()
+            .map(|target| target.choice.clone())
+            .or_else(|| pending.as_ref().map(|pending| pending.choice.clone()))
+            .unwrap_or_else(|| Choice::session(session));
         if !compacting {
             self.remember_model(provider.id(), recent, cx);
         }
@@ -889,7 +919,7 @@ impl Workspace {
                 .then(|| turn.provider_turn_id.clone())
                 .flatten();
             let item = turn.item(id.to_owned(), "user");
-            let mut message = user_message(&pending.prompt);
+            let mut message = user_message(&turn.session, &pending.prompt);
             if let Some(turn) = provider_turn_id {
                 message["providerTurnId"] = json!(turn);
             }
@@ -942,6 +972,9 @@ impl Workspace {
         if !busy {
             composer =
                 composer.when_some(self.handoff_card(session, cx), |row, card| row.child(card));
+            composer = composer.when_some(self.turn_action_view(session, cx), |row, picker| {
+                row.child(picker)
+            });
             composer = composer.when_some(self.session_review_card(session, cx), |row, review| {
                 row.child(review)
             });
@@ -1521,7 +1554,7 @@ impl Workspace {
         }
     }
 
-    fn choose_composer_model(
+    pub(super) fn choose_composer_model(
         &mut self,
         id: &str,
         provider: Provider,
@@ -1669,13 +1702,20 @@ fn access_label(mode: &str) -> &'static str {
 }
 
 fn append_user_message(session: &mut SessionUpsert, prompt: &Prompt) {
+    let message = user_message(session, prompt);
     if let Some(blocks) = session.blocks.as_array_mut() {
-        blocks.push(user_message(prompt));
+        blocks.push(message);
     }
 }
 
-fn user_message(prompt: &Prompt) -> Value {
+fn user_message(session: &SessionUpsert, prompt: &Prompt) -> Value {
     let mut block = json!({"id":uuid::Uuid::new_v4().to_string(),"role":"user","text":prompt.text});
+    let name = super::acp::native_model(&session.model);
+    block["turnModel"] = json!({
+        "harness":session.harness,
+        "id":session.model,
+        "name":if name.is_empty() { "Default model" } else { name },
+    });
     if !prompt.attachments.is_empty() {
         block["attachments"] = json!(prompt.attachments);
     }
@@ -1684,6 +1724,9 @@ fn user_message(prompt: &Prompt) -> Value {
     }
     if let Some(plan_id) = &prompt.approved_plan {
         block["approvedPlanId"] = json!(plan_id);
+    }
+    if let Some(review) = &prompt.second_opinion {
+        block["secondOpinion"] = review.clone();
     }
     if prompt.compacts_context() {
         block["internal"] = json!(true);

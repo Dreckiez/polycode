@@ -196,6 +196,8 @@ impl Workspace {
             note: None,
             planning: false,
             approved_plan: None,
+            build_target: None,
+            second_opinion: None,
             rewrite: Some(edit.target.clone()),
             handoff: None,
             referenced_notes: Vec::new(),

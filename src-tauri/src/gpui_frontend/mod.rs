@@ -41,6 +41,7 @@ mod syntax;
 mod tasks;
 mod terminal;
 mod theme;
+mod turn_actions;
 mod updates;
 mod usage;
 
@@ -134,6 +135,7 @@ struct Workspace {
     draft_plans: HashSet<String>,
     turn_edits: HashMap<String, edit_turn::Edit>,
     provider_switches: BTreeMap<String, handoff::Pending>,
+    turn_action: Option<turn_actions::Picker>,
     plan_review: Option<planning::Review>,
     attachment_tasks: HashMap<String, usize>,
     attachment_preview: Option<Entity<files::Image>>,
@@ -196,6 +198,7 @@ impl Workspace {
             draft_plans: HashSet::new(),
             turn_edits: HashMap::new(),
             provider_switches: BTreeMap::new(),
+            turn_action: None,
             plan_review: None,
             attachment_tasks: HashMap::new(),
             attachment_preview: None,
@@ -725,11 +728,12 @@ impl Workspace {
             .clone();
         let transcript = list(state.clone(), move |index, _, _| {
             let key = format!("{layout_id}-{index}");
-            if let Some(block) = session
-                .blocks
-                .get(index)
-                .or_else(|| live.get(index.checked_sub(committed)?))
-            {
+            let block = if index < committed {
+                session.blocks.get(index)
+            } else {
+                live.get(index - committed)
+            };
+            if let Some(block) = block {
                 return div()
                     .w_full()
                     .px_4()
@@ -752,11 +756,14 @@ impl Workspace {
                                 if content.is_empty() {
                                     return row;
                                 }
-                                let session = session.id.clone();
+                                let session_id = session.id.clone();
                                 let text = content.to_owned();
                                 let target = workspace.clone();
                                 let copy = text.clone();
                                 let copy_target = workspace.clone();
+                                let turn_id = block["id"]
+                                    .as_str()
+                                    .filter(|_| turn_actions::last_answer(&session.blocks, index));
                                 row.child(
                                     div()
                                         .w_full()
@@ -789,13 +796,21 @@ impl Workspace {
                                                     .on_click(move |_, _, cx| {
                                                         let _ = target.update(cx, |view, cx| {
                                                             view.save_message_as_note(
-                                                                &session,
+                                                                &session_id,
                                                                 text.clone(),
                                                                 cx,
                                                             )
                                                         });
                                                     }),
                                             )
+                                        })
+                                        .when_some(turn_id, |controls, block| {
+                                            controls.children(turn_actions::buttons(
+                                                &key,
+                                                &session.id,
+                                                block,
+                                                &workspace,
+                                            ))
                                         }),
                                 )
                             }),
@@ -963,7 +978,7 @@ impl Render for Workspace {
                     cx.notify();
                     return;
                 }
-                if this.plan_review.take().is_some() {
+                if this.turn_action.take().is_some() || this.plan_review.take().is_some() {
                     this.composer.read(cx).focus_handle().focus(window, cx);
                     cx.notify();
                     return;
