@@ -13,6 +13,7 @@ mod edit_turn;
 mod editor_search;
 mod explorer;
 mod files;
+mod handoff;
 mod input;
 mod legacy_preferences;
 mod models;
@@ -131,6 +132,7 @@ struct Workspace {
     draft_notes: HashMap<String, notebook::Card>,
     draft_plans: HashSet<String>,
     turn_edits: HashMap<String, edit_turn::Edit>,
+    provider_switches: BTreeMap<String, handoff::Pending>,
     plan_review: Option<planning::Review>,
     attachment_tasks: HashMap<String, usize>,
     attachment_preview: Option<Entity<files::Image>>,
@@ -192,6 +194,7 @@ impl Workspace {
             draft_notes: HashMap::new(),
             draft_plans: HashSet::new(),
             turn_edits: HashMap::new(),
+            provider_switches: BTreeMap::new(),
             plan_review: None,
             attachment_tasks: HashMap::new(),
             attachment_preview: None,

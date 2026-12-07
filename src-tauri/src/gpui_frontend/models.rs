@@ -288,17 +288,17 @@ impl Workspace {
 
     pub(super) fn model_settings(
         &self,
-        record: &SessionRecord,
+        key: &Key,
+        choice: &Choice,
         select: impl Fn(&mut Self, &'static str, String, &mut Context<Self>) + Clone + 'static,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let key = Key::session(record)?;
-        let Catalog::Ready(models) = self.model_catalogs.get(&key)? else {
+        let Catalog::Ready(models) = self.model_catalogs.get(key)? else {
             return None;
         };
         let model = models
             .iter()
-            .find(|model| super::acp::native_model(&record.model) == model.id)?;
+            .find(|model| super::acp::native_model(&choice.id) == model.id)?;
         if model.settings.is_empty() {
             return None;
         }
@@ -309,8 +309,10 @@ impl Workspace {
                 .p_2()
                 .gap_1()
                 .children(model.settings.iter().map(|setting| {
-                    let current = record.model_settings[setting.id]
-                        .as_str()
+                    let current = choice
+                        .settings
+                        .get(setting.id)
+                        .map(String::as_str)
                         .unwrap_or(&setting.default);
                     div()
                         .flex()

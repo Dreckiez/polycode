@@ -204,6 +204,7 @@ impl Workspace {
                 this.draft_notes.remove(&id);
                 this.draft_plans.remove(&id);
                 this.turn_edits.remove(&id);
+                this.provider_switches.remove(&id);
                 this.attachment_tasks.remove(&id);
                 this.queues.remove(&id);
                 this.recoveries.remove(&id);

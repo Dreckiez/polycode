@@ -14,6 +14,8 @@ pub(super) struct Recovery {
     finished: bool,
     #[serde(default)]
     replace_from: Option<usize>,
+    #[serde(default)]
+    handoff_origin: Option<super::handoff::Origin>,
 }
 
 impl Recovery {
@@ -45,6 +47,7 @@ impl Recovery {
             base_last_id,
             finished: false,
             replace_from: None,
+            handoff_origin: None,
         }
     }
 
@@ -81,6 +84,10 @@ impl Recovery {
         self.replace_from = Some(start);
     }
 
+    pub(super) fn switching_provider(&mut self, origin: super::handoff::Origin) {
+        self.handoff_origin = Some(origin);
+    }
+
     pub(super) fn already_saved(&self, record: &SessionRecord) -> bool {
         let first = self
             .update
@@ -103,7 +110,17 @@ impl Recovery {
         {
             return Ok((None, record.clone()));
         }
-        let mut metadata = existing.as_ref().map(super::conversation::session_update);
+        let mut metadata = if let Some(origin) = &self.handoff_origin {
+            if !existing
+                .as_ref()
+                .is_some_and(|record| origin.matches(record))
+            {
+                return Err("The original provider conversation changed. The recovery copy is still available.".into());
+            }
+            None
+        } else {
+            existing.as_ref().map(super::conversation::session_update)
+        };
         let prior = existing
             .and_then(|record| match record.blocks {
                 Value::Array(blocks) => Some(blocks),

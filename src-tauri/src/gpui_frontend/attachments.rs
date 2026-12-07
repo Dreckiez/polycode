@@ -125,6 +125,8 @@ pub(super) struct Prompt {
     #[serde(skip)]
     pub(super) rewrite: Option<super::edit_turn::Target>,
     #[serde(skip)]
+    pub(super) handoff: Option<super::handoff::Brief>,
+    #[serde(skip)]
     pub(super) referenced_notes: Vec<super::notebook::Card>,
 }
 
@@ -202,6 +204,9 @@ impl Prompt {
                     note.body.trim()
                 ));
             }
+        }
+        if let Some(handoff) = &self.handoff {
+            text = handoff.wrap(&text);
         }
         if self.planning {
             super::planning::instruction(&text)

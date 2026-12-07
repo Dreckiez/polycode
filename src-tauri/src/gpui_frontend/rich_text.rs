@@ -473,6 +473,27 @@ pub(super) fn stored_message(
     }
     let text = block["text"].as_str().unwrap_or_default();
     let role = block["role"].as_str().unwrap_or_default();
+    if role == "handoff" {
+        let name = |side: &str| {
+            block["handoff"][side]
+                .as_str()
+                .map(super::navigation::provider_name)
+                .unwrap_or("Assistant")
+        };
+        return row("Handoff").child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_2()
+                .bg(rgb(0x202020))
+                .rounded_md()
+                .child(format!("{} → {}", name("from"), name("to")))
+                .when(!text.is_empty(), |view| {
+                    view.child(div().text_sm().child(text.to_owned()))
+                }),
+        );
+    }
     if role == "tasks" {
         if let Some(list) = super::tasks::render(&block["taskList"]) {
             return div()

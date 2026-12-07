@@ -131,6 +131,10 @@ impl Workspace {
             && !self.saving_sessions.contains(id)
             && !self.recoveries.contains_key(id)
             && self
+                .session_cache
+                .get(id)
+                .is_none_or(|session| self.pending_switch(session).is_none())
+            && self
                 .queues
                 .get(id)
                 .is_none_or(|queue| queue.messages.is_empty())
@@ -193,6 +197,7 @@ impl Workspace {
             planning: false,
             approved_plan: None,
             rewrite: Some(edit.target.clone()),
+            handoff: None,
             referenced_notes: Vec::new(),
         };
         if !prompt.is_empty() && self.begin_message(id, &prompt, cx) {

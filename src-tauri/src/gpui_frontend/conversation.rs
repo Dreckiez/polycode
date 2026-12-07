@@ -11,7 +11,7 @@ use super::{
     attachments::Prompt,
     control,
     input::Input,
-    models::{Choice, Key as ModelKey, Recent, RECENT_LIMIT},
+    models::{Choice, Recent, RECENT_LIMIT},
     navigation::provider_name,
     provider::{self, Provider},
     questions::QuestionForm,
@@ -37,6 +37,8 @@ pub(super) struct ActiveTurn {
     journal: super::recovery::Recovery,
     checkpoint_at: Instant,
     rewrite: Option<Rewrite>,
+    handoff_prompt: Option<Prompt>,
+    delivering_handoff: bool,
 }
 
 struct Rewrite {
@@ -131,6 +133,20 @@ impl ActiveTurn {
     }
 
     fn receive(&mut self, event: provider::Event, cx: &mut Context<Workspace>) {
+        let was_accepted = self.prompt_accepted;
+        if self.delivering_handoff
+            && matches!(
+                &event,
+                provider::Event::Text {
+                    role: "assistant" | "reasoning" | "plan",
+                    ..
+                } | provider::Event::Tool { .. }
+                    | provider::Event::Approval { .. }
+                    | provider::Event::Questions { .. }
+            )
+        {
+            self.prompt_accepted = true;
+        }
         match event {
             provider::Event::Thread(id) => self.session.provider_session_id = Some(id),
             provider::Event::Rewound => {
@@ -237,6 +253,9 @@ impl ActiveTurn {
             provider::Event::QuestionsClosed(id) => self.questions.retain(|form| form.id != id),
             provider::Event::Steered { .. } => {}
         }
+        if self.delivering_handoff && self.prompt_accepted && !was_accepted {
+            super::handoff::mark_delivered(&mut self.session.blocks);
+        }
     }
 }
 
@@ -319,9 +338,14 @@ impl Workspace {
             return;
         }
         let Some(provider) = self
-            .session_cache
+            .turns
             .get(id)
-            .and_then(|session| Provider::parse(&session.harness))
+            .and_then(|turn| Provider::parse(&turn.session.harness))
+            .or_else(|| {
+                self.session_cache
+                    .get(id)
+                    .and_then(|session| Provider::parse(self.composer_harness(session)))
+            })
         else {
             return;
         };
@@ -344,6 +368,7 @@ impl Workspace {
             planning,
             approved_plan: None,
             rewrite: None,
+            handoff: None,
             referenced_notes: Vec::new(),
         };
         if prompt.is_empty() {
@@ -398,6 +423,7 @@ impl Workspace {
             && self.turns.get(id).is_some_and(|turn| {
                 !turn.interrupted
                     && !turn.compacting
+                    && (!turn.delivering_handoff || turn.prompt_accepted)
                     && turn.planning == planning
                     && turn.approvals.is_empty()
                     && turn.questions.is_empty()
@@ -432,10 +458,21 @@ impl Workspace {
             cx.notify();
             return false;
         }
-        let Some(provider) = Provider::parse(&session.harness) else {
+        let pending = self.pending_switch(session).cloned();
+        let harness = pending
+            .as_ref()
+            .map_or(session.harness.as_str(), |pending| pending.harness.as_str());
+        let Some(provider) = Provider::parse(harness) else {
             return false;
         };
         let compacting = prompt.compacts_context();
+        if pending.is_some() && (compacting || prompt.rewrite.is_some()) {
+            self.error = Some(
+                "Cancel the provider switch to edit or compact the current conversation.".into(),
+            );
+            cx.notify();
+            return false;
+        }
         if compacting && (!provider.supports_compaction() || session.provider_session_id.is_none())
         {
             self.error = Some(
@@ -454,7 +491,38 @@ impl Workspace {
             return false;
         }
         let mut update = session_update(session);
-        let journal = super::recovery::Recovery::new(&update);
+        let mut outbound = prompt.clone();
+        if let Some(pending) = &pending {
+            if !self
+                .settings
+                .available()
+                .any(|installed| installed == provider)
+            {
+                self.error = Some(format!(
+                    "{} is no longer available.",
+                    provider_name(provider.id())
+                ));
+                cx.notify();
+                return false;
+            }
+            let account = self
+                .settings
+                .account(&session.cwd, provider.id())
+                .filter(|account| account != "default");
+            pending.apply(&mut update, account);
+            outbound.handoff = Some(super::handoff::Brief::new(session, provider.id()));
+        } else if !compacting && prompt.rewrite.is_none() {
+            outbound.handoff = super::handoff::Brief::unfinished(session);
+        }
+        let mut journal = super::recovery::Recovery::new(&update);
+        if let Some(pending) = &pending {
+            journal.switching_provider(pending.origin.clone());
+            if let Some(brief) = &outbound.handoff {
+                if let Some(blocks) = update.blocks.as_array_mut() {
+                    blocks.push(brief.divider());
+                }
+            }
+        }
         if compacting {
             update.context_used = None;
         }
@@ -513,16 +581,20 @@ impl Workspace {
             append_user_message(&mut update, prompt);
             None
         };
-        let recent = Choice::session(session);
+        let recent = pending.as_ref().map_or_else(
+            || Choice::session(session),
+            |pending| pending.choice.clone(),
+        );
         if !compacting {
             self.remember_model(provider.id(), recent, cx);
         }
         self.error = None;
+        let delivering_handoff = outbound.handoff.is_some();
         let (process, events) = provider::start(
             self.backend.clone(),
             provider,
             update.clone(),
-            prompt.clone(),
+            outbound,
             cx.background_executor().clone(),
         );
         let id = id.to_owned();
@@ -545,6 +617,8 @@ impl Workspace {
                 journal,
                 checkpoint_at: Instant::now(),
                 rewrite,
+                handoff_prompt: pending.map(|_| prompt.clone()),
+                delivering_handoff,
             },
         );
         self.queue_layout_save(cx);
@@ -641,6 +715,20 @@ impl Workspace {
         let Some(mut turn) = self.turns.remove(id) else {
             return;
         };
+        if let Some(prompt) = turn.handoff_prompt.take() {
+            if turn.interrupted && !turn.prompt_accepted {
+                let queue = self.queues.entry(id.to_owned()).or_default();
+                queue.paused = true;
+                queue.messages.push_front(QueuedMessage::new(prompt));
+                self.queue_layout_save(cx);
+                cx.notify();
+                return;
+            }
+            self.provider_switches.remove(id);
+        }
+        if turn.delivering_handoff && (turn.prompt_accepted || !turn.interrupted) {
+            super::handoff::mark_delivered(&mut turn.session.blocks);
+        }
         let finished = !turn.interrupted && !turn.compacting;
         if let Some(rewrite) = turn.rewrite.take() {
             if !rewrite.rewound {
@@ -701,6 +789,14 @@ impl Workspace {
         if let Some(cached) = self.session_cache.get_mut(id) {
             let record = Rc::make_mut(cached);
             record.title.clone_from(&turn.session.title);
+            record.harness.clone_from(&turn.session.harness);
+            record.model.clone_from(&turn.session.model);
+            record
+                .model_settings
+                .clone_from(&turn.session.model_settings);
+            record
+                .provider_account_id
+                .clone_from(&turn.session.provider_account_id);
             record.blocks.clone_from(&turn.session.blocks);
             record
                 .provider_session_id
@@ -806,20 +902,19 @@ impl Workspace {
         let Some(turn) = self.turns.get(session) else {
             return Vec::new();
         };
+        let appended = if turn.handoff_prompt.is_some() { 2 } else { 1 };
         let mut blocks: Vec<_> = turn
             .rewrite
             .as_ref()
             .filter(|rewrite| !rewrite.rewound)
-            .map(|rewrite| rewrite.message.clone())
-            .or_else(|| {
+            .map(|rewrite| vec![rewrite.message.clone()])
+            .unwrap_or_else(|| {
                 turn.session
                     .blocks
                     .as_array()
-                    .and_then(|blocks| blocks.last())
-                    .cloned()
-            })
-            .into_iter()
-            .collect();
+                    .map(|blocks| blocks[blocks.len().saturating_sub(appended)..].to_vec())
+                    .unwrap_or_default()
+            });
         if turn.output.is_empty() {
             blocks.push(json!({"role":"status","text":if turn.compacting { "Compacting context…" } else { "Working…" }}));
         } else {
@@ -845,6 +940,8 @@ impl Workspace {
             row.child(queue)
         });
         if !busy {
+            composer =
+                composer.when_some(self.handoff_card(session, cx), |row, card| row.child(card));
             composer = composer.when_some(self.session_review_card(session, cx), |row, review| {
                 row.child(review)
             });
@@ -1006,15 +1103,14 @@ impl Workspace {
         let model_id = session.id.clone();
         let recent_id = session.id.clone();
         let setting_id = session.id.clone();
-        let model = session.model.clone();
-        let model_key = ModelKey::session(session);
+        let model = self.composer_model(session);
+        let harness = self.composer_harness(session);
+        let model_key = self.composer_model_key(session);
         let setting_key = model_key.clone();
         let file_session = session.id.clone();
         let folder_session = file_session.clone();
-        let label = provider_name(&session.harness).to_owned();
-        let writable_provider = !busy
-            && session.provider_session_id.is_none()
-            && session.blocks.as_array().is_some_and(Vec::is_empty);
+        let label = provider_name(harness).to_owned();
+        let writable_provider = !busy && self.settings.available().next().is_some();
         div()
             .flex()
             .items_center()
@@ -1041,10 +1137,10 @@ impl Workspace {
                         .p_1()
                         .truncate()
                         .max_w(px(140.))
-                        .child(if session.model.is_empty() {
+                        .child(if model.is_empty() {
                             "Default model".into()
                         } else {
-                            session.model.clone()
+                            model.to_owned()
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let Some(key) = model_key.clone() else { return };
@@ -1081,9 +1177,7 @@ impl Workspace {
                 )
             })
             .when(
-                !busy
-                    && session.harness != "antigravity"
-                    && !self.draft_plans.contains(&session.id),
+                !busy && harness != "antigravity" && !self.draft_plans.contains(&session.id),
                 |row| {
                     row.child(
                         control("composer-access")
@@ -1115,7 +1209,7 @@ impl Workspace {
                     ),
             )
             .child(div().flex_1())
-            .when(session.harness != "fx", |row| {
+            .when(harness != "fx", |row| {
                 row.child(
                     control("attach-files")
                         .p_1()
@@ -1146,7 +1240,7 @@ impl Workspace {
                     control(format!("select-provider-{}", provider.id()))
                         .child(provider_name(provider.id()))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.change_provider(&session, provider, cx)
+                            this.select_composer_provider(&session, provider, cx)
                         }))
                 })),
             Some(ComposerOptions::Access(owner)) if owner == &id => div()
@@ -1164,24 +1258,47 @@ impl Workspace {
                         }))
                 })),
             Some(ComposerOptions::Model(owner, input)) if owner == &id => {
-                let Some(key) = ModelKey::session(session) else {
+                let Some(key) = self.composer_model_key(session) else {
                     return div();
                 };
                 let provider = key.provider;
                 self.model_picker(
                     &key,
                     input,
-                    &session.model,
+                    self.composer_model(session),
                     move |this, choice: Choice, cx| {
                         this.choose_composer_model(&id, provider, choice, cx);
                     },
                     cx,
                 )
             }
-            Some(ComposerOptions::ModelSettings(owner)) if owner == &id => self
-                .model_settings(
-                    session,
+            Some(ComposerOptions::ModelSettings(owner)) if owner == &id => {
+                let Some(key) = self.composer_model_key(session) else {
+                    return div();
+                };
+                let choice = self.pending_switch(session).map_or_else(
+                    || Choice::session(session),
+                    |pending| pending.choice.clone(),
+                );
+                self.model_settings(
+                    &key,
+                    &choice,
                     move |this, setting, value, cx| {
+                        if this.turns.contains_key(&id) || this.saving_sessions.contains(&id) {
+                            return;
+                        }
+                        let switching = this
+                            .session_cache
+                            .get(&id)
+                            .is_some_and(|session| this.pending_switch(session).is_some());
+                        if let Some(pending) =
+                            this.provider_switches.get_mut(&id).filter(|_| switching)
+                        {
+                            pending.choice.settings.insert(setting.into(), value);
+                            this.queue_layout_save(cx);
+                            cx.notify();
+                            return;
+                        }
                         this.update_session_options(&id, cx, |record| {
                             record.model_settings[setting] = json!(value)
                         });
@@ -1190,15 +1307,17 @@ impl Workspace {
                     cx,
                 )
                 .unwrap_or_else(|| {
-                    let loading = ModelKey::session(session)
-                        .and_then(|key| self.model_catalogs.get(&key))
+                    let loading = self
+                        .model_catalogs
+                        .get(&key)
                         .is_none_or(|state| matches!(state, super::models::Catalog::Loading));
                     div().p_2().text_xs().child(if loading {
                         "Loading model settings…"
                     } else {
                         "No settings were reported for this model."
                     })
-                }),
+                })
+            }
             Some(ComposerOptions::RecentModels {
                 owner,
                 focus,
@@ -1252,9 +1371,11 @@ impl Workspace {
             return;
         };
         let choices = self.recent_choices(session);
+        let harness = self.composer_harness(session);
+        let current_model = self.composer_model(session);
         let selected = choices
             .iter()
-            .position(|model| model.harness == session.harness && model.choice.id == session.model)
+            .position(|model| model.harness == harness && model.choice.id == current_model)
             .unwrap_or_default();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -1267,31 +1388,33 @@ impl Workspace {
     }
 
     fn recent_choices(&self, session: &SessionRecord) -> Vec<Recent> {
-        let can_switch = session.provider_session_id.is_none()
-            && session.blocks.as_array().is_some_and(Vec::is_empty);
+        let harness = self.composer_harness(session);
+        let current_model = self.composer_model(session);
         let mut choices: Vec<_> = self
             .settings
             .recent_models()
             .iter()
             .filter(|model| {
                 model.harness == session.harness
-                    || (can_switch
-                        && self
-                            .settings
-                            .available()
-                            .any(|provider| provider.id() == model.harness))
+                    || self
+                        .settings
+                        .available()
+                        .any(|provider| provider.id() == model.harness)
             })
             .take(RECENT_LIMIT)
             .cloned()
             .collect();
         if !choices
             .iter()
-            .any(|model| model.harness == session.harness && model.choice.id == session.model)
+            .any(|model| model.harness == harness && model.choice.id == current_model)
         {
             choices.truncate(RECENT_LIMIT - 1);
             choices.push(Recent {
-                harness: session.harness.clone(),
-                choice: Choice::session(session),
+                harness: harness.to_owned(),
+                choice: self.pending_switch(session).map_or_else(
+                    || Choice::session(session),
+                    |pending| pending.choice.clone(),
+                ),
             });
         }
         choices
@@ -1350,8 +1473,8 @@ impl Workspace {
                         super::acp::native_model(&model.choice.id)
                     };
                     let label = format!("{} · {display}", provider_name(&model.harness));
-                    let current =
-                        model.harness == session.harness && model.choice.id == session.model;
+                    let current = model.harness == self.composer_harness(session)
+                        && model.choice.id == self.composer_model(session);
                     control(format!("recent-model-{index}"))
                         .p_1()
                         .w_full()
@@ -1405,28 +1528,54 @@ impl Workspace {
         mut choice: Choice,
         cx: &mut Context<Self>,
     ) {
-        if self.turns.contains_key(id) || self.saving_sessions.contains(id) {
+        if self.turns.contains_key(id)
+            || self.saving_sessions.contains(id)
+            || self.recoveries.contains_key(id)
+        {
             return;
         }
         let Some(record) = self.session_cache.get(id) else {
             return;
         };
         if record.harness != provider.id() {
+            if !self
+                .settings
+                .available()
+                .any(|available| available == provider)
+            {
+                return;
+            }
             if record.provider_session_id.is_some()
                 || record
                     .blocks
                     .as_array()
                     .is_none_or(|blocks| !blocks.is_empty())
-                || !self
-                    .settings
-                    .available()
-                    .any(|available| available == provider)
             {
+                if let Some(pending) = self.pending_switch(record) {
+                    if pending.harness == provider.id() && pending.choice.id == choice.id {
+                        choice = pending.choice.clone();
+                    }
+                }
+                self.provider_switches.insert(
+                    id.to_owned(),
+                    super::handoff::Pending {
+                        origin: super::handoff::Origin::session(record),
+                        harness: provider.id().into(),
+                        choice: choice.clone(),
+                    },
+                );
+                self.composer_options = None;
+                self.remember_model(provider.id(), choice, cx);
+                self.queue_layout_save(cx);
+                cx.notify();
                 return;
             }
             self.change_provider(id, provider, cx);
         } else if record.model == choice.id {
             choice = Choice::session(record);
+        }
+        if self.provider_switches.remove(id).is_some() {
+            self.queue_layout_save(cx);
         }
         self.update_session_options(id, cx, |record| {
             record.model.clone_from(&choice.id);
@@ -1435,10 +1584,30 @@ impl Workspace {
         self.remember_model(provider.id(), choice, cx);
     }
 
+    fn select_composer_provider(&mut self, id: &str, provider: Provider, cx: &mut Context<Self>) {
+        let Some(record) = self.session_cache.get(id) else {
+            return;
+        };
+        let choice = if record.harness == provider.id() {
+            Choice::session(record)
+        } else if let Some(pending) = self
+            .pending_switch(record)
+            .filter(|pending| pending.harness == provider.id())
+        {
+            pending.choice.clone()
+        } else {
+            self.settings.default_model(provider.id())
+        };
+        self.choose_composer_model(id, provider, choice, cx);
+    }
+
     fn change_provider(&mut self, id: &str, provider: Provider, cx: &mut Context<Self>) {
+        let Some(record) = self.session_cache.get(id) else {
+            return;
+        };
         let account = self
             .settings
-            .account(&self.project, provider.id())
+            .account(&record.cwd, provider.id())
             .filter(|account| account != "default");
         self.prefer_provider(provider, cx);
         let default_model = self.settings.default_model(provider.id());

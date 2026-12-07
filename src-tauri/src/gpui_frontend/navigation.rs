@@ -253,6 +253,7 @@ pub(super) struct SavedLayout {
     recoveries: BTreeMap<String, super::recovery::Recovery>,
     session_folders: BTreeMap<String, Vec<session_folders::Folder>>,
     turn_edits: BTreeMap<String, super::edit_turn::SavedEdit>,
+    provider_switches: BTreeMap<String, super::handoff::Pending>,
     sidebar_open: bool,
 }
 
@@ -729,6 +730,7 @@ impl Workspace {
         self.draft_attachments = layout.draft_attachments.into_iter().collect();
         self.draft_notes = layout.draft_notes.into_iter().collect();
         self.draft_plans = layout.draft_plans.into_iter().collect();
+        self.provider_switches = layout.provider_switches;
         for (id, edit) in layout.turn_edits {
             self.restore_turn_edit(&id, edit.target, edit.text, edit.attachments, cx);
         }
@@ -888,6 +890,7 @@ impl Workspace {
             recoveries,
             session_folders: self.nav.session_folders.clone(),
             turn_edits,
+            provider_switches: self.provider_switches.clone(),
             sidebar_open: self.nav.sidebar_open,
         }
     }
