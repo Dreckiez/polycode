@@ -14,7 +14,7 @@ use tauri::Manager;
 use super::{
     control,
     dock::{self, Dock},
-    files::{EditorState, Files},
+    files::{EditorState, FileGroup, Files},
     input::Input,
     panes::{Direction, Pane, Surface},
     preferences, Workspace,
@@ -95,6 +95,8 @@ struct OpenTab {
     id: String,
     focused: String,
     layout: Pane,
+    #[serde(default)]
+    editor_focus: Option<String>,
 }
 
 #[derive(Clone)]
@@ -341,26 +343,48 @@ impl Navigation {
                     .or_default()
                     .editor;
                 for pane in tab.editor_panes {
-                    if layout.editor().is_none()
-                        && pane.files.iter().any(|file| file.plain())
+                    let paths: Vec<_> = pane
+                        .files
+                        .iter()
+                        .filter(|file| file.plain())
+                        .map(|file| file.path.clone())
+                        .collect();
+                    let selected = pane
+                        .files
+                        .iter()
+                        .find(|file| file.id == pane.active_file_id && file.plain())
+                        .map(|file| file.path.clone())
+                        .or_else(|| paths.first().cloned());
+                    for path in &paths {
+                        if !editor.paths.contains(path) {
+                            editor.paths.push(path.clone());
+                        }
+                    }
+                    if !paths.is_empty()
+                        && session.is_some()
                         && layout.set_surface(&pane.id, Surface::Editor)
                     {
                         surfaces.insert(pane.id.clone());
-                    }
-                    for file in pane.files.iter().filter(|file| file.plain()) {
-                        if !editor.paths.iter().any(|path| path == &file.path) {
-                            editor.paths.push(file.path.clone());
+                        editor.groups.insert(
+                            pane.id.clone(),
+                            FileGroup {
+                                paths,
+                                active: selected.clone(),
+                            },
+                        );
+                        editor.standalone.get_or_insert_with(FileGroup::default);
+                    } else if !paths.is_empty() {
+                        let standalone = editor.standalone.get_or_insert_with(FileGroup::default);
+                        standalone.paths.extend(paths);
+                        if tab.id == snapshot.active_tab_id || standalone.active.is_none() {
+                            standalone.active.clone_from(&selected);
                         }
                     }
                     if tab.id == snapshot.active_tab_id
                         && (pane.id == tab.focused_id || session.is_none())
                     {
-                        if let Some(file) = pane
-                            .files
-                            .iter()
-                            .find(|file| file.id == pane.active_file_id && file.plain())
-                        {
-                            editor.active = Some(file.path.clone());
+                        if let Some(path) = selected {
+                            editor.active = Some(path);
                             editor.visible = true;
                         }
                     }
@@ -402,6 +426,9 @@ impl Navigation {
             let Some(first_chat) = layout.first_chat() else {
                 continue;
             };
+            let editor_focus = layout
+                .is_editor(&tab.focused_id)
+                .then(|| tab.focused_id.clone());
             let focused = if layout.contains(&tab.focused_id) && !surfaces.contains(&tab.focused_id)
             {
                 tab.focused_id
@@ -421,6 +448,7 @@ impl Navigation {
                 id: tab.id,
                 focused,
                 layout,
+                editor_focus,
             });
         }
         for dock in snapshot
@@ -487,6 +515,7 @@ impl Navigation {
             id: uuid::Uuid::new_v4().to_string(),
             focused: id.to_owned(),
             layout: Pane::leaf(id.to_owned()),
+            editor_focus: None,
         });
     }
 
@@ -512,6 +541,26 @@ impl Navigation {
             .iter_mut()
             .find(|tab| tab.layout.contains(session))
             .map(|tab| &mut tab.layout)
+    }
+
+    pub(super) fn focused_editor(&self, session: &str) -> Option<&str> {
+        let tab = self.tabs.iter().find(|tab| tab.layout.contains(session))?;
+        tab.editor_focus
+            .as_deref()
+            .filter(|id| tab.layout.is_editor(id))
+            .or_else(|| tab.layout.editor())
+    }
+
+    pub(super) fn select_editor(&mut self, session: &str, id: &str) -> bool {
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.layout.contains(session) && tab.layout.is_editor(id))
+        {
+            tab.editor_focus = Some(id.to_owned());
+            return true;
+        }
+        false
     }
 
     pub(super) fn focus(&mut self, session: &str) {
@@ -854,6 +903,13 @@ impl Workspace {
             return;
         };
         let tab = self.nav.tabs.remove(index);
+        let mut editors = Vec::new();
+        tab.layout.editor_ids(&mut editors);
+        if let Some(files) = self.project_files_mut(&tab.project) {
+            for id in editors {
+                files.retire_group(&id);
+            }
+        }
         let mut leaves = Vec::new();
         tab.layout.leaves(&mut leaves);
         for leaf in leaves {
@@ -888,12 +944,31 @@ impl Workspace {
             self.close_workspace_tab(&tab, cx);
             return;
         }
-        if self.active_editor_pane() == Some(id) {
-            self.files.close();
+        let editor = self
+            .nav
+            .layout(id)
+            .is_some_and(|layout| layout.is_editor(id));
+        if editor && self.active_editor_pane() == Some(id) {
             self.file_focus = false;
             self.editor_search = None;
         }
+        if editor {
+            if let Some(project) = self
+                .nav
+                .tabs
+                .iter()
+                .find(|tab| tab.layout.is_editor(id))
+                .map(|tab| tab.project.clone())
+            {
+                if let Some(files) = self.project_files_mut(&project) {
+                    files.retire_group(id);
+                }
+            }
+        }
         let next = self.nav.remove_pane(id);
+        if editor {
+            self.load_active_file(cx);
+        }
         self.release_idle_pane(id);
         if self.requested_session.as_deref() == Some(id) {
             self.focus_after_close(next, cx);
@@ -917,6 +992,7 @@ impl Workspace {
             self.session = None;
             self.requested_session = None;
             self.beside = false;
+            self.load_active_file(cx);
         }
     }
 
@@ -979,15 +1055,9 @@ impl Workspace {
                 if chats.len() != 1 {
                     return None;
                 }
-                // A tab with one chat may also have running terminals and a shared editor.
+                // A tab with one chat may also have running terminals and editor groups.
                 // Carry its other panes into the destination before removing its tab.
-                let source = source.clone();
-                if layout.editor().is_some() {
-                    let editor = source.editor().map(str::to_owned);
-                    source.retain(&mut |leaf| editor.as_deref() != Some(leaf))
-                } else {
-                    Some(source)
-                }
+                Some(source.clone())
             })
             .unwrap_or_else(|| Pane::leaf(id.to_owned()));
         if !layout.insert_at(target, moved, direction, before) {

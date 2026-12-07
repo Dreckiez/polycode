@@ -127,6 +127,31 @@ impl Pane {
         }
     }
 
+    pub(super) fn editor_ids(&self, ids: &mut Vec<String>) {
+        match self {
+            Self::Leaf {
+                id,
+                surface: Surface::Editor,
+            } => ids.push(id.clone()),
+            Self::Split { children, .. } => {
+                for child in children {
+                    child.editor_ids(ids);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn is_editor(&self, id: &str) -> bool {
+        matches!(
+            self.leaf_node(id),
+            Some(Self::Leaf {
+                surface: Surface::Editor,
+                ..
+            })
+        )
+    }
+
     fn leaf_node(&self, target: &str) -> Option<&Self> {
         match self {
             Self::Leaf { id, .. } => (id == target).then_some(self),
@@ -361,28 +386,35 @@ impl Render for PaneDrag {
 }
 
 impl Workspace {
-    pub(super) fn ensure_editor_pane(&mut self) {
+    pub(super) fn ensure_editor_pane(&mut self) -> Option<String> {
         let Some(chat) = self.requested_session.as_deref() else {
-            return;
+            return None;
         };
-        if let Some(layout) = self
-            .nav
-            .layout_mut(chat)
-            .filter(|layout| layout.editor().is_none())
-        {
-            layout.insert_at(
-                chat,
-                Pane::surface(Surface::Editor),
-                Direction::Right,
-                false,
-            );
+        let layout = self.nav.layout_mut(chat)?;
+        if layout.editor().is_some() {
+            return None;
         }
+        let pane = Pane::surface(Surface::Editor);
+        let id = pane.first_leaf().to_owned();
+        layout
+            .insert_at(chat, pane, Direction::Right, false)
+            .then_some(id)
     }
 
     pub(super) fn active_editor_pane(&self) -> Option<&str> {
-        self.nav
-            .layout(self.requested_session.as_deref()?)?
-            .editor()
+        self.nav.focused_editor(self.requested_session.as_deref()?)
+    }
+
+    pub(super) fn editor_panes(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        if let Some(layout) = self
+            .requested_session
+            .as_deref()
+            .and_then(|chat| self.nav.layout(chat))
+        {
+            layout.editor_ids(&mut ids);
+        }
+        ids
     }
 
     pub(super) fn ensure_terminal_panes(&mut self, cx: &mut Context<Self>) {
@@ -468,16 +500,7 @@ impl Workspace {
             .requested_session
             .as_deref()
             .and_then(|session| self.nav.layout(session))
-            .cloned()
-            .and_then(|layout| {
-                if self.files.visible {
-                    Some(layout)
-                } else if let Some(editor) = layout.editor().map(str::to_owned) {
-                    layout.retain(&mut |id| id != editor)
-                } else {
-                    Some(layout)
-                }
-            });
+            .cloned();
         let Some(layout) = layout else {
             return self.empty_transcript(cx);
         };
@@ -502,7 +525,12 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .child(self.surface_header(id, "Editor".into(), cx))
-                    .child(div().flex_1().min_h_0().child(self.files_view(cx))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(self.files_view(Some(id), cx)),
+                    ),
                 Pane::Leaf {
                     surface: Surface::Terminal { cwd },
                     ..
@@ -666,6 +694,10 @@ impl Workspace {
 
     fn surface_header(&self, id: &str, label: String, cx: &mut Context<Self>) -> Div {
         let close = id.to_owned();
+        let editor = self
+            .nav
+            .layout(id)
+            .is_some_and(|layout| layout.is_editor(id));
         div()
             .flex()
             .items_center()
@@ -675,6 +707,25 @@ impl Workspace {
             .px_3()
             .bg(rgb(0x252525))
             .child(self.pane_handle(id, label))
+            .when(editor, |header| {
+                header.children(
+                    [
+                        ("Split right", Direction::Right),
+                        ("Split down", Direction::Down),
+                    ]
+                    .into_iter()
+                    .map(|(label, direction)| {
+                        let id = id.to_owned();
+                        control(label)
+                            .p_1()
+                            .text_xs()
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.split_editor_group(&id, direction, window, cx)
+                            }))
+                    }),
+                )
+            })
             .child(
                 control(format!("close-split-{id}"))
                     .p_1()
@@ -774,8 +825,12 @@ impl Workspace {
                 .map(|(id, _)| id.clone())
         };
         let Some(target) = target else { return };
-        if Some(target.as_str()) == editor {
-            self.file_focus = true;
+        if self
+            .nav
+            .layout(chat)
+            .is_some_and(|layout| layout.is_editor(&target))
+        {
+            self.focus_editor_group(Some(&target), cx);
             if let Some(input) = self.active_editor() {
                 input.read(cx).focus_handle().focus(window, cx);
             } else {

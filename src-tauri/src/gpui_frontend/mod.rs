@@ -351,7 +351,9 @@ impl Workspace {
             Sidebar::Changes => self.load_changes(project.clone(), cx),
             Sidebar::Sessions => {}
         }
-        self.load_active_file(cx);
+        if selected.is_none() {
+            self.load_active_file(cx);
+        }
         self.request(
             move |app| {
                 let sessions =
@@ -403,23 +405,15 @@ impl Workspace {
         self.settings_open = false;
         self.current_diff = None;
         self.show_notes = false;
-        let has_editor = self
-            .nav
-            .layout(&id)
-            .is_some_and(|layout| layout.editor().is_some());
-        if has_editor {
-            self.files.show();
-        } else if !keep_editor {
-            self.editor_search = None;
-            self.files.close();
-        }
+        let carry_editor = keep_editor && self.files.visible && self.requested_session.is_none();
+        self.editor_search = None;
         self.focus_pane(&id, cx);
-        if self.files.visible {
-            self.ensure_editor_pane();
-            self.load_active_file(cx);
-        } else if let Some(editor) = self.active_editor_pane().map(str::to_owned) {
-            self.close_pane(&editor, cx);
+        if carry_editor {
+            if let Some(editor) = self.ensure_editor_pane() {
+                self.files.carry_standalone_into(editor);
+            }
         }
+        self.load_active_file(cx);
         self.file_focus = keep_editor && self.files.visible;
         self.ensure_terminal_panes(cx);
         let mut ids = Vec::new();
@@ -977,7 +971,7 @@ impl Render for Workspace {
                                 } else if self.current_diff.is_some() {
                                     self.diff_view(cx)
                                 } else if self.files.visible && self.requested_session.is_none() {
-                                    self.files_view(cx)
+                                    self.files_view(None, cx)
                                 } else {
                                     self.workspace_panes(cx)
                                 },
