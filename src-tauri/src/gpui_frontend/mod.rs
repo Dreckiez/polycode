@@ -12,6 +12,7 @@ mod editor_search;
 mod explorer;
 mod files;
 mod input;
+mod legacy_preferences;
 mod models;
 mod navigation;
 mod notebook;

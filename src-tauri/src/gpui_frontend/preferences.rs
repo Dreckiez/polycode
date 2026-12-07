@@ -121,8 +121,13 @@ fn path(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
         .map_err(|error| error.to_string())
 }
 
-pub(super) fn load(app: &AppHandle) -> Result<Preferences, String> {
-    Ok(load_file(app, "gpui-preferences.json")?.unwrap_or_default())
+pub(super) fn load(app: &AppHandle) -> Result<(Preferences, bool), String> {
+    if let Some(settings) = load_file(app, "gpui-preferences.json")? {
+        return Ok((settings, false));
+    }
+    let legacy = super::legacy_preferences::load(app)?;
+    let imported = legacy.is_some();
+    Ok((legacy.unwrap_or_default(), imported))
 }
 
 pub(super) fn load_file<T: DeserializeOwned>(

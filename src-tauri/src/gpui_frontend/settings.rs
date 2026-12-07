@@ -163,9 +163,12 @@ impl Workspace {
     pub(super) fn load_preferences(&mut self, cx: &mut Context<Self>) {
         self.request(
             |app| preferences::load(&app),
-            |this, preferences, _| {
+            |this, (preferences, imported), cx| {
                 if this.settings.revision.load(Ordering::Acquire) == 0 {
                     this.settings.preferences = preferences;
+                    if imported {
+                        this.save_preferences(cx);
+                    }
                 }
             },
             cx,
