@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::theme::rgb;
 use gpui::{div, prelude::*, px, Context, Div, Entity, PromptLevel, Window};
@@ -19,6 +19,7 @@ struct Repo {
     graph: Option<GitHistory>,
     selected_commit: Option<(String, String, Option<Vec<GitChangedFile>>)>,
     show_history: bool,
+    collapsed_changes: HashSet<(bool, String)>,
     busy: bool,
 }
 
@@ -131,6 +132,27 @@ impl Workspace {
 
     pub(super) fn stage_path(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
         self.git_operation(Operation::StageFile(path, staged), cx);
+    }
+
+    pub(super) fn change_node_open(&self, staged: bool, path: &str) -> bool {
+        self.source_control
+            .projects
+            .get(&self.project)
+            .is_none_or(|repo| !repo.collapsed_changes.contains(&(staged, path.to_owned())))
+    }
+
+    pub(super) fn toggle_change_node(&mut self, staged: bool, path: &str, cx: &mut Context<Self>) {
+        let nodes = &mut self
+            .source_control
+            .projects
+            .entry(self.project.clone())
+            .or_default()
+            .collapsed_changes;
+        let key = (staged, path.to_owned());
+        if !nodes.remove(&key) {
+            nodes.insert(key);
+        }
+        cx.notify();
     }
 
     pub(super) fn prepare_source_control(&mut self, project: &str, cx: &mut Context<Self>) {

@@ -1,5 +1,6 @@
 use super::theme::rgb;
 use gpui::{div, prelude::*, px, Context, Div};
+use std::collections::BTreeMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -11,7 +12,7 @@ use super::{
     syntax::{self, Span},
     Workspace,
 };
-use crate::fs::{self, GitDiffIndex, GitFileDiff};
+use crate::fs::{self, GitChangedFile, GitDiffIndex, GitFileDiff};
 
 pub(super) enum Diff {
     Comparison(Box<Comparison>),
@@ -26,6 +27,26 @@ pub(super) struct Comparison {
     cancelled: Arc<AtomicBool>,
     original_syntax: Vec<Span>,
     current_syntax: Vec<Span>,
+}
+
+#[derive(Default)]
+struct ChangeDirectory<'a> {
+    directories: BTreeMap<&'a str, ChangeDirectory<'a>>,
+    files: Vec<(&'a str, &'a GitChangedFile)>,
+}
+
+impl<'a> ChangeDirectory<'a> {
+    fn add(&mut self, entry: &'a GitChangedFile) {
+        let mut parts = entry.relative.split('/');
+        let Some(file) = parts.next_back() else {
+            return;
+        };
+        let mut current = self;
+        for folder in parts {
+            current = current.directories.entry(folder).or_default();
+        }
+        current.files.push((file, entry));
+    }
 }
 
 impl Drop for Comparison {
@@ -235,94 +256,165 @@ impl Workspace {
                                             .child("No changes"),
                                     )
                                 })
-                                .children([true, false].into_iter().map(|staged| {
-                                    let files = changes.files.iter().filter(|entry| {
-                                        if staged {
-                                            entry.staged
-                                        } else {
-                                            entry.unstaged
-                                        }
-                                    });
-                                    div()
-                                        .child(
-                                            div()
-                                                .p_2()
-                                                .text_size(super::theme::font_px(11.))
-                                                .text_color(rgb(0x999999))
-                                                .child(if staged {
-                                                    "Staged changes"
-                                                } else {
-                                                    "Changes"
-                                                }),
-                                        )
-                                        .children(files.map(|entry| {
-                                            let review = entry.relative.clone();
-                                            let path = review.clone();
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .rounded_md()
-                                                .child(
-                                                    control(format!("change-{staged}-{review}"))
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .gap_1()
-                                                        .py_1()
-                                                        .px_2()
-                                                        .text_size(super::theme::font_px(12.))
-                                                        .child(
-                                                            div()
-                                                                .truncate()
-                                                                .flex_1()
-                                                                .child(entry.relative.clone()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_color(rgb(0xc29955))
-                                                                .child(entry.status.clone()),
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.open_change(
-                                                                    review.clone(),
-                                                                    staged,
-                                                                    cx,
-                                                                )
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    control(format!("stage-{staged}-{path}"))
-                                                        .p_1()
-                                                        .child(if staged { "−" } else { "+" })
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.stage_path(
-                                                                    path.clone(),
-                                                                    staged,
-                                                                    cx,
-                                                                )
-                                                            },
-                                                        )),
-                                                )
-                                                .when(
-                                                    !staged
-                                                        && !self.source_control.busy(&self.project),
-                                                    |row| {
-                                                        row.child(
-                                                            self.discard_button(
-                                                                &entry.relative,
-                                                                cx,
-                                                            ),
-                                                        )
-                                                    },
-                                                )
-                                        }))
-                                })),
+                                .children(
+                                    [true, false]
+                                        .into_iter()
+                                        .map(|staged| self.change_section(changes, staged, cx)),
+                                ),
                         )
                     },
                 )
+            })
+    }
+
+    fn change_section(&self, changes: &GitDiffIndex, staged: bool, cx: &mut Context<Self>) -> Div {
+        let files: Vec<_> = changes
+            .files
+            .iter()
+            .filter(|entry| if staged { entry.staged } else { entry.unstaged })
+            .collect();
+        let open = self.change_node_open(staged, "");
+        let tree = self.settings.general().changes_as_tree;
+        let label = if staged { "Staged changes" } else { "Changes" };
+        div()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .child(
+                        control(format!("toggle-changes-section-{staged}"))
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .p_1()
+                            .child(if open { "▾" } else { "▸" })
+                            .child(div().truncate().child(label))
+                            .child(
+                                div()
+                                    .text_color(rgb(0x999999))
+                                    .child(files.len().to_string()),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_change_node(staged, "", cx)
+                            })),
+                    )
+                    .child(
+                        control(format!("toggle-changes-view-{staged}"))
+                            .p_1()
+                            .child(if tree { "List view" } else { "Tree view" })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_changes_view(cx))),
+                    ),
+            )
+            .when(open, |section| {
+                if tree {
+                    let mut root = ChangeDirectory::default();
+                    for file in files {
+                        root.add(file);
+                    }
+                    section.child(self.change_directory(&root, "", 0, staged, cx))
+                } else {
+                    section.children(
+                        files
+                            .into_iter()
+                            .map(|file| self.change_file_row(file, &file.relative, 0, staged, cx)),
+                    )
+                }
+            })
+    }
+
+    fn change_directory(
+        &self,
+        directory: &ChangeDirectory<'_>,
+        parent: &str,
+        depth: usize,
+        staged: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .children(directory.directories.iter().map(|(name, child)| {
+                let path = if parent.is_empty() {
+                    (*name).to_owned()
+                } else {
+                    format!("{parent}/{name}")
+                };
+                let toggle = path.clone();
+                let open = self.change_node_open(staged, &path);
+                div()
+                    .child(
+                        control(format!("change-folder-{staged}-{path}"))
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .gap_1()
+                            .py_1()
+                            .pl(px(8. + depth as f32 * 12.))
+                            .text_size(super::theme::font_px(12.))
+                            .child(if open { "▾" } else { "▸" })
+                            .child(div().flex_1().truncate().child((*name).to_owned()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_change_node(staged, &toggle, cx);
+                            })),
+                    )
+                    .when(open, |row| {
+                        row.child(self.change_directory(child, &path, depth + 1, staged, cx))
+                    })
+            }))
+            .children(
+                directory
+                    .files
+                    .iter()
+                    .map(|(label, file)| self.change_file_row(file, label, depth, staged, cx)),
+            )
+    }
+
+    fn change_file_row(
+        &self,
+        entry: &GitChangedFile,
+        label: &str,
+        depth: usize,
+        staged: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let review = entry.relative.clone();
+        let path = review.clone();
+        let busy = self.source_control.busy(&self.project);
+        div()
+            .flex()
+            .items_center()
+            .rounded_md()
+            .child(
+                control(format!("change-{staged}-{review}"))
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .gap_1()
+                    .py_1()
+                    .px_2()
+                    .pl(px(8. + depth as f32 * 12.))
+                    .text_size(super::theme::font_px(12.))
+                    .child(div().truncate().flex_1().child(label.to_owned()))
+                    .child(div().text_color(rgb(0xc29955)).child(entry.status.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_change(review.clone(), staged, cx);
+                    })),
+            )
+            .when(!busy, |row| {
+                row.child(
+                    control(format!("stage-{staged}-{path}"))
+                        .p_1()
+                        .aria_label(if staged { "Unstage file" } else { "Stage file" })
+                        .child(if staged { "−" } else { "+" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.stage_path(path.clone(), staged, cx)
+                        })),
+                )
+                .when(!staged, |row| {
+                    row.child(self.discard_button(&entry.relative, cx))
+                })
             })
     }
 

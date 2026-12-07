@@ -186,6 +186,13 @@ impl Workspace {
         );
     }
 
+    pub(super) fn toggle_changes_view(&mut self, cx: &mut Context<Self>) {
+        self.settings.preferences.general.changes_as_tree =
+            !self.settings.general().changes_as_tree;
+        self.save_preferences(cx);
+        cx.notify();
+    }
+
     pub(super) fn prefer_provider(&mut self, provider: Provider, cx: &mut Context<Self>) {
         self.settings.preferences.preferred_provider = Some(provider.id().into());
         self.save_preferences(cx);

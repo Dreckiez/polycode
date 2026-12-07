@@ -32,6 +32,7 @@ pub(super) struct General {
     pub(super) live_agents: bool,
     pub(super) queue_follow_ups: bool,
     pub(super) unified_diff: bool,
+    pub(super) changes_as_tree: bool,
 }
 
 impl Default for General {
@@ -43,6 +44,7 @@ impl Default for General {
             live_agents: true,
             queue_follow_ups: false,
             unified_diff: false,
+            changes_as_tree: false,
         }
     }
 }

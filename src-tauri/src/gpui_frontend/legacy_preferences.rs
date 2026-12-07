@@ -25,6 +25,7 @@ const KEYS: &[&str] = &[
     "polycode.liveAgentsEnabled",
     "polycode.followUpBehavior",
     "polycode.diffViewer",
+    "polycode.changesView",
     "polycode.themePreset",
     "polycode.colorScheme",
     "polycode.uiScale",
@@ -202,6 +203,7 @@ fn convert(items: &Items) -> Preferences {
     result.general.live_agents = text("polycode.liveAgentsEnabled") != Some("0");
     result.general.queue_follow_ups = text("polycode.followUpBehavior") == Some("queue");
     result.general.unified_diff = text("polycode.diffViewer") == Some("unified");
+    result.general.changes_as_tree = text("polycode.changesView") == Some("tree");
     let appearance = &mut result.appearance;
     if let Some(id) = text("polycode.themePreset")
         .filter(|id| theme::presets().iter().any(|preset| preset.id == *id))
