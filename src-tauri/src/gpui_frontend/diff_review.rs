@@ -9,13 +9,19 @@ use std::{
     time::Duration,
 };
 
-use gpui::{div, list, prelude::*, px, App, Context, Div, ListAlignment, ListState, WeakEntity};
+use gpui::{
+    div, list, prelude::*, px, App, Context, Div, Entity, ListAlignment, ListState, WeakEntity,
+    Window,
+};
 use similar::{ChangeTag, TextDiff};
 use tauri::Manager;
 
 use super::{
     changes::Diff,
-    control, syntax,
+    control,
+    input::Input,
+    navigation::AddDiffComment,
+    syntax,
     theme::{font_px, rgb},
     Workspace,
 };
@@ -31,6 +37,7 @@ pub(super) struct Review {
     selection: Option<(String, bool)>,
     list: ListState,
     cancelled: Arc<AtomicBool>,
+    comment: Option<Comment>,
 }
 
 #[derive(Clone)]
@@ -63,6 +70,13 @@ struct Line {
     after: Option<usize>,
     bytes: Range<usize>,
     terminated: bool,
+}
+
+struct Comment {
+    location: String,
+    quoted_line: String,
+    deleted: bool,
+    input: Entity<Input>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -134,6 +148,7 @@ impl Review {
         let workspace = cx.entity().downgrade();
         let files = self.files.clone();
         let rows = self.rows.clone();
+        let review = self.cancelled.clone();
         let working = self.is_working_tree();
         let title = match &self.source {
             Source::WorkingTree => "Working tree changes".into(),
@@ -185,9 +200,11 @@ impl Review {
                         Row::Status(file) => {
                             div().p_2().px_4().text_xs().child(files[*file].status())
                         }
-                        Row::Line(file, line) => files[*file]
-                            .contents()
-                            .map_or_else(div, |contents| contents.line_view(*line)),
+                        Row::Line(file, line) => {
+                            files[*file].contents().map_or_else(div, |contents| {
+                                contents.line_view(*file, *line, &review, &workspace)
+                            })
+                        }
                         Row::Fold(file, fold) => {
                             fold_button(&files[*file], *file, *fold, &workspace)
                         }
@@ -197,6 +214,9 @@ impl Review {
                 .flex_1()
                 .min_h_0(),
             )
+            .when_some(self.comment.as_ref(), |pane, comment| {
+                pane.child(comment.view(cx))
+            })
     }
 }
 
@@ -334,6 +354,7 @@ impl Workspace {
             list: ListState::new(0, ListAlignment::Top, px(400.)),
             selection: selected,
             cancelled: Arc::new(AtomicBool::new(false)),
+            comment: None,
         };
         review.rebuild_rows();
         self.current_diff = Some(Diff::Review(review));
@@ -430,6 +451,146 @@ impl Workspace {
             }
         }
     }
+
+    fn open_diff_comment(
+        &mut self,
+        review_id: &Arc<AtomicBool>,
+        file: usize,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Diff::Review(review)) = self.current_diff.as_mut().filter(|diff| {
+            matches!(diff, Diff::Review(review) if Arc::ptr_eq(review_id, &review.cancelled))
+        }) else { return };
+        let Some(contents) = review.files.get(file).and_then(File::contents) else {
+            return;
+        };
+        let Some(line) = contents.lines.get(index) else {
+            return;
+        };
+        let location = line.after.or(line.before).map_or_else(
+            || contents.diff.relative.clone(),
+            |line| format!("{}:{}", contents.diff.relative, line + 1),
+        );
+        let deleted = line.after.is_none();
+        let (marker, text) = match (line.before, line.after) {
+            (_, None) => ('-', &contents.diff.original),
+            (None, _) => ('+', &contents.diff.current),
+            _ => (' ', &contents.diff.current),
+        };
+        let quoted_line = format!("> {marker}{}", &text[line.bytes.clone()]);
+        let input = cx.new(|cx| Input::new(String::new(), cx));
+        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        input.read(cx).focus_handle().focus(window, cx);
+        review.comment = Some(Comment {
+            location,
+            quoted_line,
+            deleted,
+            input,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn dismiss_diff_comment(&mut self) -> bool {
+        match self.current_diff.as_mut() {
+            Some(Diff::Review(review)) => review.comment.take().is_some(),
+            _ => false,
+        }
+    }
+
+    fn add_diff_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Diff::Review(review)) = self.current_diff.as_mut() else {
+            return;
+        };
+        let Some(comment) = review.comment.as_ref() else {
+            return;
+        };
+        let text = comment.input.read(cx).text().trim();
+        if text.is_empty() {
+            return;
+        }
+        let location = comment.location.replace('`', "\\`");
+        let suffix = if comment.deleted {
+            " (deleted line)"
+        } else {
+            ""
+        };
+        let draft = format!(
+            "Diff comment on `{location}`{suffix}:\n\n{}\n\n{text}",
+            comment.quoted_line
+        );
+        let target = if let Source::Session { id, .. } = &review.source {
+            Some(id.clone())
+        } else {
+            self.requested_session.clone()
+        };
+        let id = target.unwrap_or_else(|| self.create_session());
+        self.open_session(id.clone(), cx);
+        let input = self.pane_input(&id, cx);
+        input.update(cx, |input, cx| {
+            let end = input.text().len();
+            if end == 0 {
+                input.replace(0..0, &draft, cx);
+            } else {
+                input.replace(end..end, &format!("\n\n{draft}"), cx);
+            }
+        });
+        input.read(cx).focus_handle().focus(window, cx);
+        self.queue_layout_save(cx);
+        cx.notify();
+    }
+}
+
+impl Comment {
+    fn view(&self, cx: &Context<Workspace>) -> Div {
+        let ready = !self.input.read(cx).text().trim().is_empty();
+        div()
+            .key_context("DiffComment")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .border_t_1()
+            .border_color(rgb(0x303030))
+            .on_action(
+                cx.listener(|this, _: &AddDiffComment, window, cx| {
+                    this.add_diff_comment(window, cx)
+                }),
+            )
+            .child(div().text_xs().child(self.location.clone()))
+            .child(
+                div()
+                    .id("diff-comment-input")
+                    .min_h(px(50.))
+                    .max_h(px(140.))
+                    .overflow_y_scroll()
+                    .track_scroll(self.input.read(cx).scroll())
+                    .p_2()
+                    .bg(rgb(0x282828))
+                    .child(self.input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        control("cancel-diff-comment")
+                            .child("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dismiss_diff_comment();
+                                cx.notify();
+                            })),
+                    )
+                    .when(ready, |row| {
+                        row.child(control("add-diff-comment").child("Add to chat").on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.add_diff_comment(window, cx);
+                            }),
+                        ))
+                    }),
+            )
+    }
 }
 
 fn file_header(file: &File, index: usize, working: bool, workspace: &WeakEntity<Workspace>) -> Div {
@@ -525,8 +686,16 @@ impl Contents {
         result
     }
 
-    fn line_view(&self, index: usize) -> Div {
+    fn line_view(
+        &self,
+        file: usize,
+        index: usize,
+        review: &Arc<AtomicBool>,
+        workspace: &WeakEntity<Workspace>,
+    ) -> Div {
         let line = &self.lines[index];
+        let review = review.clone();
+        let workspace = workspace.clone();
         let (marker, background, source, spans) = match (line.before, line.after) {
             (Some(_), None) => ("−", 0x392426, &self.diff.original, &self.original_syntax),
             (None, Some(_)) => ("+", 0x24382a, &self.diff.current, &self.current_syntax),
@@ -547,6 +716,19 @@ impl Contents {
             .bg(rgb(background))
             .font_family("Consolas")
             .text_size(font_px(12.))
+            .child(
+                control(format!("comment-on-diff-{file}-{index}"))
+                    .w(px(20.))
+                    .flex_none()
+                    .p_0()
+                    .child("+")
+                    .aria_label("Comment on this line")
+                    .on_click(move |_, window, cx| {
+                        let _ = workspace.update(cx, |view, cx| {
+                            view.open_diff_comment(&review, file, index, window, cx)
+                        });
+                    }),
+            )
             .child(number(line.before))
             .child(number(line.after))
             .child(div().w(px(17.)).flex_none().child(marker))
@@ -560,7 +742,7 @@ impl Contents {
             .when(!line.terminated && marker != " ", |row| {
                 row.child(
                     div()
-                        .pl(px(107.))
+                        .pl(px(127.))
                         .font_family("Consolas")
                         .text_size(font_px(11.))
                         .text_color(rgb(0xa1a1a1))

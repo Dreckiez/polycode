@@ -966,6 +966,10 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &Back, window, cx| {
+                if this.dismiss_diff_comment() {
+                    cx.notify();
+                    return;
+                }
                 if !this.settings_open && this.nav.search.is_none() && this.mentions.close() {
                     cx.notify();
                     return;
