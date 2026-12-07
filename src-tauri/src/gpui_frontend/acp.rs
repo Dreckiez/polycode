@@ -560,6 +560,20 @@ impl Acp<'_> {
                         fields.insert(field.into(), value.clone());
                     }
                 }
+                let paths: Vec<_> = ["locations", "content"]
+                    .into_iter()
+                    .flat_map(|key| {
+                        tool.get(key)
+                            .or_else(|| update.get(key))
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                    })
+                    .filter_map(|location| location["path"].as_str())
+                    .collect();
+                if !paths.is_empty() {
+                    fields.insert("paths".into(), json!(paths));
+                }
                 self.emit(Event::Tool {
                     item: item.into(),
                     fields: Value::Object(fields),

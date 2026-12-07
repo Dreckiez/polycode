@@ -11,6 +11,7 @@ use std::{
 
 use gpui::{div, list, prelude::*, px, App, Context, Div, ListAlignment, ListState, WeakEntity};
 use similar::{ChangeTag, TextDiff};
+use tauri::Manager;
 
 use super::{
     changes::Diff,
@@ -18,15 +19,25 @@ use super::{
     theme::{font_px, rgb},
     Workspace,
 };
-use crate::fs::{self, GitChangedFile, GitFileDiff};
+use crate::{
+    checkpoint::{self, CheckpointFile},
+    fs::{self, GitChangedFile, GitFileDiff},
+};
 
 pub(super) struct Review {
-    revision: Option<String>,
+    source: Source,
     files: Rc<Vec<File>>,
     rows: Rc<Vec<Row>>,
     selection: Option<(String, bool)>,
     list: ListState,
     cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+enum Source {
+    WorkingTree,
+    Commit(String),
+    Session { id: String, cwd: String },
 }
 
 #[derive(Clone)]
@@ -70,7 +81,7 @@ impl Drop for Review {
 
 impl Review {
     pub(super) fn is_working_tree(&self) -> bool {
-        self.revision.is_none()
+        matches!(self.source, Source::WorkingTree)
     }
 
     fn rebuild_rows(&mut self) {
@@ -124,10 +135,11 @@ impl Review {
         let files = self.files.clone();
         let rows = self.rows.clone();
         let working = self.is_working_tree();
-        let title = self.revision.as_ref().map_or_else(
-            || "Working tree changes".into(),
-            |sha| format!("Commit {}", sha.chars().take(8).collect::<String>()),
-        );
+        let title = match &self.source {
+            Source::WorkingTree => "Working tree changes".into(),
+            Source::Commit(sha) => format!("Commit {}", sha.chars().take(8).collect::<String>()),
+            Source::Session { .. } => "Session changes".into(),
+        };
         div()
             .size_full()
             .flex()
@@ -222,7 +234,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some(changes) = self.changes.get(&self.project) else {
-            self.open_review(None, Vec::new(), selected, cx);
+            self.open_review(Source::WorkingTree, Vec::new(), selected, cx);
             self.load_changes(self.project.clone(), cx);
             return;
         };
@@ -236,7 +248,7 @@ impl Workspace {
                     .map(move |file| File::new(file.clone(), staged))
             })
             .collect();
-        self.open_review(None, files, selected, cx);
+        self.open_review(Source::WorkingTree, files, selected, cx);
     }
 
     pub(super) fn refresh_working_review(&mut self, cx: &mut Context<Self>) {
@@ -255,7 +267,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.open_review(
-            Some(sha),
+            Source::Commit(sha),
             files
                 .into_iter()
                 .map(|file| File::new(file, false))
@@ -265,9 +277,41 @@ impl Workspace {
         );
     }
 
+    pub(super) fn open_session_review(
+        &mut self,
+        id: String,
+        cwd: String,
+        files: &[CheckpointFile],
+        path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_review(
+            Source::Session { id, cwd },
+            files
+                .iter()
+                .map(|file| {
+                    File::new(
+                        GitChangedFile {
+                            path: file.path.clone(),
+                            relative: file.relative.clone(),
+                            status: file.status.clone(),
+                            additions: file.additions,
+                            deletions: file.deletions,
+                            staged: false,
+                            unstaged: false,
+                        },
+                        false,
+                    )
+                })
+                .collect(),
+            path.map(|path| (path, false)),
+            cx,
+        );
+    }
+
     fn open_review(
         &mut self,
-        revision: Option<String>,
+        source: Source,
         files: Vec<File>,
         selected: Option<(String, bool)>,
         cx: &mut Context<Self>,
@@ -284,7 +328,7 @@ impl Workspace {
             })
             .or_else(|| (!files.is_empty()).then_some(0));
         let mut review = Review {
-            revision,
+            source,
             files: Rc::new(files),
             rows: Rc::new(Vec::new()),
             list: ListState::new(0, ListAlignment::Top, px(400.)),
@@ -326,7 +370,7 @@ impl Workspace {
         if file.expanded {
             review.selection = Some((file.info.relative.clone(), file.staged));
         }
-        let revision = review.revision.clone();
+        let source = review.source.clone();
         let cancelled = review.cancelled.clone();
         review.rebuild_rows();
         cx.notify();
@@ -336,12 +380,24 @@ impl Workspace {
         let cwd = self.project.clone();
         let load = cancelled.clone();
         self.request(
-            move |_| {
+            move |app| {
                 let loaded = tauri::async_runtime::block_on(async {
-                    if let Some(sha) = revision {
-                        fs::git_commit_file_diff(cwd, sha, path).await
-                    } else {
-                        fs::git_file_diff(cwd, path, staged).await
+                    match source {
+                        Source::WorkingTree => fs::git_file_diff(cwd, path, staged).await,
+                        Source::Commit(sha) => fs::git_commit_file_diff(cwd, sha, path).await,
+                        Source::Session { id, cwd } => {
+                            checkpoint::session_checkpoint_file_diff(app.state(), id, cwd, path)
+                                .await
+                                .map(|diff| GitFileDiff {
+                                    path: diff.path,
+                                    relative: diff.relative,
+                                    status: diff.status,
+                                    original: diff.original,
+                                    current: diff.current,
+                                    binary: diff.binary,
+                                    too_large: diff.too_large,
+                                })
+                        }
                     }
                 });
                 Ok(loaded.map(|diff| Contents::new(diff, load)))

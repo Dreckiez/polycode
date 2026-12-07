@@ -212,9 +212,13 @@ fn tool_fields(name: &str, parameters: &Value, output: Option<&str>, done: bool)
         .as_str()
         .or_else(|| parameters["TargetFile"].as_str())
         .or_else(|| parameters["path"].as_str());
-    let mut fields = json!({"title":title,"kind":"other","status":if done { "completed" } else { "in_progress" }});
+    let name = name.to_ascii_lowercase();
+    let edit = ["write", "edit", "replace", "patch"]
+        .into_iter()
+        .any(|kind| name.contains(kind));
+    let mut fields = json!({"title":title,"kind":if edit { "edit" } else { "other" },"status":if done { "completed" } else { "in_progress" }});
     if let Some(path) = path {
-        fields["preview"] = json!({"path":path,"kind":"read"});
+        fields["preview"] = json!({"path":path,"kind":if edit { "write" } else { "read" }});
     }
     if let Some(output) = output {
         fields["detail"] = json!(&output[..output.floor_char_boundary(500)]);

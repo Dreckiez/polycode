@@ -602,6 +602,9 @@ impl Conversation<'_> {
                 _ => "other",
             };
             let mut fields = json!({"status":status,"title":title,"kind":kind});
+            if kind == "edit" {
+                fields["paths"] = json!(super::session_review::input_paths(&state["input"]));
+            }
             if let Some(detail) = detail {
                 fields["detail"] = json!(detail.chars().take(8192).collect::<String>());
             }

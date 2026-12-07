@@ -335,6 +335,9 @@ impl Rpc<'_> {
                 _ => "other",
             };
             fields["kind"] = json!(tool_kind);
+            if tool_kind == "edit" {
+                fields["paths"] = json!(super::session_review::input_paths(&frame["args"]));
+            }
             let argument = ["path", "file_path", "command", "pattern"]
                 .into_iter()
                 .find_map(|key| frame["args"][key].as_str());

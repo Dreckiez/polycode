@@ -365,6 +365,15 @@ pub(super) fn start(
             _ => {}
         }
         prompt.load_note_mentions(child.app.clone()).await;
+        let cwd = session.worktree_cwd.as_ref().unwrap_or(&session.cwd);
+        if !prompt.compacts_context() && !cwd.is_empty() && cwd != "~" {
+            let _ = crate::checkpoint::session_checkpoint_ensure(
+                child.app.state(),
+                session.id.clone(),
+                cwd.clone(),
+            )
+            .await;
+        }
         let result = match provider {
             Provider::Codex => super::codex::run(child, session, prompt, &events).await,
             Provider::Antigravity => super::antigravity::run(child, session, prompt, &events).await,

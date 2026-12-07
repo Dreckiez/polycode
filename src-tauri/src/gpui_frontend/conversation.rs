@@ -416,6 +416,17 @@ impl Workspace {
         let Some(session) = self.session_cache.get(id) else {
             return false;
         };
+        let worktree = session
+            .worktree_cwd
+            .as_ref()
+            .unwrap_or(&session.cwd)
+            .clone();
+        let project = session.cwd.clone();
+        if self.review_is_busy(&worktree) {
+            self.error = Some("Wait for the session changes to finish updating".into());
+            cx.notify();
+            return false;
+        }
         let Some(provider) = Provider::parse(&session.harness) else {
             return false;
         };
@@ -528,14 +539,22 @@ impl Workspace {
             },
         );
         self.queue_layout_save(cx);
+        let app = self.backend.clone();
         cx.spawn(async move |view, cx| {
+            let mut tracked = super::session_review::TrackEdits::default();
             while let Ok(event) = events.recv().await {
+                let batch: Vec<_> = std::iter::once(event)
+                    .chain((0..15).map_while(|_| events.try_recv().ok()))
+                    .collect();
+                for event in batch.iter().filter_map(|event| event.as_ref().ok()) {
+                    if !compacting {
+                        tracked.observe(&app, &id, &worktree, event).await;
+                    }
+                }
                 if view
                     .update(cx, |view, cx| {
                         let mut rewound = false;
-                        for event in std::iter::once(event)
-                            .chain((0..15).map_while(|_| events.try_recv().ok()))
-                        {
+                        for event in batch {
                             match event {
                                 Ok(provider::Event::Steered { id: message, error }) => {
                                     view.settle_steer(&id, &message, error, cx);
@@ -585,7 +604,24 @@ impl Workspace {
                     return;
                 }
             }
-            let _ = view.update(cx, |view, cx| view.save_turn(&id, cx));
+            let _ = view.update(cx, |view, cx| {
+                if tracked.captured {
+                    if let Some(files) = view.project_files_mut(&project) {
+                        files.reload_clean(cx);
+                    }
+                    if view.project == project {
+                        view.refresh_files(cx);
+                        view.load_active_file(cx);
+                        if view.nav.sidebar == super::navigation::Sidebar::Changes {
+                            view.load_changes(project, cx);
+                        }
+                    }
+                }
+                view.save_turn(&id, cx);
+                if !compacting {
+                    view.load_session_review(id, worktree, cx);
+                }
+            });
         })
         .detach();
         cx.notify();
@@ -796,6 +832,9 @@ impl Workspace {
             row.child(queue)
         });
         if !busy {
+            composer = composer.when_some(self.session_review_card(session, cx), |row, review| {
+                row.child(review)
+            });
             composer =
                 composer.when_some(self.plan_controls(session, cx), |row, plan| row.child(plan));
             composer = composer.when_some(self.edit_turn_controls(session, cx), |row, edit| {

@@ -29,6 +29,7 @@ mod queue;
 mod recovery;
 mod reminder_view;
 mod rich_text;
+mod session_review;
 mod settings;
 mod source_control;
 mod syntax;
@@ -141,6 +142,7 @@ struct Workspace {
     changes: HashMap<String, crate::fs::GitDiffIndex>,
     source_control: source_control::SourceControl,
     current_diff: Option<changes::Diff>,
+    session_reviews: HashMap<String, session_review::ReviewState>,
     settings_open: bool,
     settings: settings::Settings,
     model_catalogs: HashMap<models::Key, models::Catalog>,
@@ -199,6 +201,7 @@ impl Workspace {
             changes: HashMap::new(),
             source_control: source_control::SourceControl::default(),
             current_diff: None,
+            session_reviews: HashMap::new(),
             settings_open: false,
             settings: settings::Settings::default(),
             model_catalogs: HashMap::new(),
@@ -508,6 +511,15 @@ impl Workspace {
                     match record {
                         Ok(Some(session)) => {
                             this.nav.set_title(&id, &session.title);
+                            this.load_session_review(
+                                id.clone(),
+                                session
+                                    .worktree_cwd
+                                    .as_ref()
+                                    .unwrap_or(&session.cwd)
+                                    .clone(),
+                                cx,
+                            );
                             let session = Rc::new(session);
                             if this.requested_session.as_ref() == Some(&id) {
                                 this.session = Some(session.clone());

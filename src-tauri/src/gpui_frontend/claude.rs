@@ -450,9 +450,14 @@ fn tool_fields(name: &str, input: &Value, status: &str) -> Value {
     let path = input["file_path"]
         .as_str()
         .or_else(|| input["path"].as_str());
-    let mut result = json!({"title": input["command"].as_str().or(path).unwrap_or(name),"status":status,"kind":"other"});
+    let edit = matches!(name, "Edit" | "Write" | "MultiEdit" | "NotebookEdit");
+    let mut result = json!({"title": input["command"].as_str().or(path).unwrap_or(name),
+        "status":status,"kind":if edit { "edit" } else { "other" }});
+    if edit {
+        result["paths"] = json!(super::session_review::input_paths(input));
+    }
     if let Some(path) = path {
-        result["preview"] = json!({"kind":"read","path":path});
+        result["preview"] = json!({"kind":if edit { "write" } else { "read" },"path":path});
     }
     result
 }

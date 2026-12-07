@@ -469,8 +469,14 @@ fn transcript_event(method: &str, params: &Value) -> Option<Event> {
                     let diff = first["diff"].as_str().unwrap_or_default();
                     let lines: Vec<_> = diff.lines().filter(|line| !line.starts_with("@@") && !line.starts_with("+++") && !line.starts_with("---"))
                         .take(80).map(|line| json!({"text":line,"kind":if line.starts_with('+') { "add" } else if line.starts_with('-') { "del" } else { "context" }})).collect();
+                    let paths: Vec<_> = item["changes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|change| change["path"].as_str())
+                        .collect();
                     json!({"title":path.map_or_else(|| "Edit file".to_owned(), |path| format!("Edit {path}")),
-                        "status":status,"kind":"edit","preview":{"kind":"write","path":path,"lines":lines}})
+                        "status":status,"kind":"edit","paths":paths,"preview":{"kind":"write","path":path,"lines":lines}})
                 }
                 "mcpToolCall" => {
                     json!({"title":format!("{}:{}",item["server"].as_str().unwrap_or("MCP"),item["tool"].as_str().unwrap_or("Tool")),
