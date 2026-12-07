@@ -33,6 +33,7 @@ pub(super) struct Files {
     groups: BTreeMap<String, FileGroup>,
     next_read: u64,
     folder_reads: HashMap<String, u64>,
+    locations: HashMap<String, (usize, usize)>,
 }
 
 struct FileTab {
@@ -629,6 +630,18 @@ impl Workspace {
         self.select_file(group.as_deref(), path, cx);
     }
 
+    pub(super) fn open_file_at(
+        &mut self,
+        path: String,
+        location: Option<(usize, usize)>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(location) = location {
+            self.files.locations.insert(path.clone(), location);
+        }
+        self.open_file(path, cx);
+    }
+
     fn select_file(&mut self, group: Option<&str>, path: String, cx: &mut Context<Self>) {
         let Some(tabs) = self.files.group_mut(group) else {
             return;
@@ -778,6 +791,16 @@ impl Workspace {
         let read = self.files.next_read;
         let current = self.files.tabs.iter_mut().find(|tab| tab.path == path);
         if let Some(current) = current {
+            if let FileContent::Text { input, .. } = &current.content {
+                if let Some((line, column)) = self.files.locations.remove(&path) {
+                    input.update(cx, |input, cx| input.select_location(line, column, cx));
+                }
+            } else if matches!(
+                current.content,
+                FileContent::Error(_) | FileContent::Image(_)
+            ) {
+                self.files.locations.remove(&path);
+            }
             if let FileContent::Image(image) = &mut current.content {
                 if image.is_none() {
                     *image = Some(cx.new(|cx| Image::new(PathBuf::from(&path), cx)));
@@ -795,6 +818,7 @@ impl Workspace {
             });
         }
         if has_image_preview(&path) {
+            self.files.locations.remove(&path);
             let image = cx.new(|cx| Image::new(PathBuf::from(&path), cx));
             if let Some(tab) = self.files.tabs.iter_mut().find(|tab| tab.path == path) {
                 tab.content = FileContent::Image(Some(image));
@@ -814,6 +838,7 @@ impl Workspace {
                         tab.path == path
                             && matches!(tab.content, FileContent::Loading(active) if active == read)
                     }) {
+                        let location = files.locations.remove(&path);
                         tab.content = match content {
                             Ok(content) => {
                                 let crlf = content.contains("\r\n")
@@ -825,6 +850,11 @@ impl Workspace {
                                 };
                                 let input =
                                     cx.new(|cx| Input::new_file(path.clone(), saved.clone(), cx));
+                                if let Some((line, column)) = location {
+                                    input.update(cx, |input, cx| {
+                                        input.select_location(line, column, cx)
+                                    });
+                                }
                                 cx.observe(&input, |view, input, cx| {
                                     view.editor_document_changed(&input, cx);
                                     cx.notify();
@@ -950,6 +980,9 @@ impl Workspace {
         self.files
             .tabs
             .retain(|tab| !unused.contains(tab.path.as_str()));
+        self.files
+            .locations
+            .retain(|path, _| !unused.contains(path.as_str()));
         if self
             .files
             .active

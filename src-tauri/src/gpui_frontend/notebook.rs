@@ -706,6 +706,7 @@ impl Workspace {
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             this.select_note(beside.clone(), cx);
+                                                            this.artifacts.close();
                                                             this.show_notes = false;
                                                             this.beside = true;
                                                             this.queue_layout_save(cx);

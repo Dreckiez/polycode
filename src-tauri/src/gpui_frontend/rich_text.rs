@@ -32,14 +32,14 @@ impl Cache {
         *self.0.borrow_mut() = Memo::default();
     }
 
-    fn markdown(&self, key: &str, text: &str) -> Rc<Vec<Block>> {
+    fn markdown(&self, key: &str, text: &str, artifact: bool) -> Rc<Vec<Block>> {
         let mut cache = self.0.borrow_mut();
         if let Some((previous, rendered)) = cache.items.get(key) {
             if previous == text {
                 return rendered.clone();
             }
         }
-        let blocks = Rc::new(parse(text));
+        let blocks = Rc::new(parse(text, artifact));
         if text.len() <= 96 * 1024 {
             if !cache.items.contains_key(key) {
                 cache.order.push_back(key.to_owned());
@@ -154,7 +154,7 @@ impl Document {
     }
 }
 
-fn parse(markdown: &str) -> Vec<Block> {
+fn parse(markdown: &str, artifact: bool) -> Vec<Block> {
     let mut doc = Document::default();
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
@@ -203,9 +203,7 @@ fn parse(markdown: &str) -> Vec<Block> {
             Event::Start(Tag::Emphasis) => doc.italic = true,
             Event::Start(Tag::Strikethrough) => doc.strike = true,
             Event::Start(Tag::Link { dest_url, .. }) => {
-                if url::Url::parse(&dest_url).is_ok_and(|url| {
-                    matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
-                }) {
+                if web_link(&dest_url) || (artifact && file_link(&dest_url).is_some()) {
                     doc.link = Some(dest_url.into_string());
                 }
             }
@@ -250,8 +248,17 @@ fn parse(markdown: &str) -> Vec<Block> {
             Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
                 doc.push(&text, false)
             }
-            Event::Code(text) => doc.push(&text, true),
-            Event::SoftBreak => doc.push(" ", false),
+            Event::Code(text) => {
+                let link = artifact && doc.link.is_none() && file_link(&text).is_some();
+                if link {
+                    doc.link = Some(text.to_string());
+                }
+                doc.push(&text, true);
+                if link {
+                    doc.link = None;
+                }
+            }
+            Event::SoftBreak => doc.push(if artifact { "\n" } else { " " }, false),
             Event::HardBreak => doc.push("\n", false),
             Event::Rule => {
                 doc.flush();
@@ -265,7 +272,12 @@ fn parse(markdown: &str) -> Vec<Block> {
     doc.blocks
 }
 
-fn line(text: &Line, id: String, app: &AppHandle) -> gpui::AnyElement {
+fn line(
+    text: &Line,
+    id: String,
+    app: &AppHandle,
+    files: Option<(&str, &WeakEntity<Workspace>)>,
+) -> gpui::AnyElement {
     let styled = StyledText::new(text.text.clone())
         .with_highlights(text.runs.clone())
         .with_font_family_overrides(
@@ -279,17 +291,59 @@ fn line(text: &Line, id: String, app: &AppHandle) -> gpui::AnyElement {
     }
     let (ranges, urls): (Vec<_>, Vec<_>) = text.links.iter().cloned().unzip();
     let app = app.clone();
+    let files = files.map(|(cwd, workspace)| (cwd.to_owned(), workspace.clone()));
     InteractiveText::new(id, styled)
-        .on_click(ranges, move |index, _, _| {
+        .on_click(ranges, move |index, _, cx| {
             if let Some(url) = urls.get(index) {
-                let _ = app.opener().open_url(url, None::<&str>);
+                if web_link(url) {
+                    let _ = app.opener().open_url(url, None::<&str>);
+                } else if let Some((cwd, workspace)) = &files {
+                    if let Some((path, location)) = file_link(url) {
+                        if (cwd.is_empty() || cwd == "~")
+                            && !std::path::Path::new(&path).is_absolute()
+                        {
+                            return;
+                        }
+                        if let Some(path) = resolve_path(&path, cwd) {
+                            let _ = workspace
+                                .update(cx, |view, cx| view.open_file_at(path, location, cx));
+                        }
+                    }
+                }
             }
         })
         .into_any_element()
 }
 
 pub(super) fn markdown(cache: &Cache, key: &str, text: &str, app: &AppHandle) -> Div {
-    let document = cache.markdown(key, text);
+    markdown_view(cache, key, text, app, None)
+}
+
+pub(super) fn artifact_markdown(
+    cache: &Cache,
+    key: &str,
+    text: &str,
+    cwd: Option<&str>,
+    app: &AppHandle,
+    workspace: &WeakEntity<Workspace>,
+) -> Div {
+    markdown_view(
+        cache,
+        key,
+        text,
+        app,
+        Some((cwd.unwrap_or_default(), workspace)),
+    )
+}
+
+fn markdown_view(
+    cache: &Cache,
+    key: &str,
+    text: &str,
+    app: &AppHandle,
+    files: Option<(&str, &WeakEntity<Workspace>)>,
+) -> Div {
+    let document = cache.markdown(key, text, files.is_some());
     div()
         .flex()
         .flex_col()
@@ -316,7 +370,7 @@ pub(super) fn markdown(cache: &Cache, key: &str, text: &str, app: &AppHandle) ->
                             .font_weight(FontWeight::BOLD)
                             .text_color(super::theme::syntax("heading", 0xf9a8c9))
                     })
-                    .child(line(text, id, app)),
+                    .child(line(text, id, app, files)),
                 Block::Rule => div().h(px(1.)).bg(rgb(0x343434)).my_1(),
                 Block::Image { alt, source } => {
                     if source.starts_with("/note-assets/") {
@@ -399,7 +453,7 @@ pub(super) fn markdown(cache: &Cache, key: &str, text: &str, app: &AppHandle) ->
                                     .py_1()
                                     .border_r_1()
                                     .border_color(rgb(0x363636))
-                                    .child(line(cell, format!("{id}-{row}-{column}"), app))
+                                    .child(line(cell, format!("{id}-{row}-{column}"), app, files))
                             }))
                     })),
             }
@@ -596,6 +650,83 @@ fn resolve_path(path: &str, cwd: &str) -> Option<String> {
     ))
 }
 
+fn web_link(target: &str) -> bool {
+    url::Url::parse(target)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+}
+
+fn numeric_suffix(path: &str) -> Option<(&str, usize)> {
+    let (path, number) = path.rsplit_once(':')?;
+    let number = number.parse::<usize>().ok().filter(|number| *number > 0)?;
+    Some((path, number))
+}
+
+fn file_link(target: &str) -> Option<(String, Option<(usize, usize)>)> {
+    let target = target.trim();
+    let (path, fragment) = target.split_once('#').unwrap_or((target, ""));
+    let mut location = fragment
+        .strip_prefix('L')
+        .and_then(|fragment| fragment.split('-').next())
+        .and_then(|line| line.parse::<usize>().ok())
+        .filter(|line| *line > 0)
+        .map(|line| (line, 1));
+    let path = if location.is_none() {
+        if let Some((stem, number)) = numeric_suffix(path) {
+            if let Some((stem, line)) = numeric_suffix(stem) {
+                location = Some((line, number));
+                stem
+            } else {
+                location = Some((number, 1));
+                stem
+            }
+        } else {
+            path
+        }
+    } else {
+        path
+    };
+    let path = if path.starts_with("file://") {
+        let url = url::Url::parse(path).ok()?;
+        if url.host_str().is_some_and(|host| host != "localhost") {
+            return None;
+        }
+        crate::fs::path_to_js(&url.to_file_path().ok()?)
+    } else {
+        percent_encoding::percent_decode_str(path)
+            .decode_utf8()
+            .ok()?
+            .replace('\\', "/")
+    };
+    let path = if path.as_bytes().get(2) == Some(&b':') && path.starts_with('/') {
+        &path[1..]
+    } else {
+        &path
+    };
+    let drive =
+        path.as_bytes().get(1..3) == Some(b":/") && path.as_bytes()[0].is_ascii_alphabetic();
+    if path.is_empty()
+        || path == "."
+        || path.starts_with("//")
+        || path.starts_with('?')
+        || path.contains('\0')
+        || (path.contains(':') && !drive)
+    {
+        return None;
+    }
+    let looks_like_file = path.contains('/')
+        || ["dockerfile", "makefile", "gemfile", "license"]
+            .iter()
+            .any(|name| path.eq_ignore_ascii_case(name))
+        || path.rsplit_once('.').is_some_and(|(_, extension)| {
+            (1..=12).contains(&extension.len())
+                && extension.as_bytes()[0].is_ascii_alphabetic()
+                && extension
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'+')
+        });
+    looks_like_file.then(|| (path.to_owned(), location))
+}
+
 fn message(cache: &Cache, key: &str, role: &str, text: &str, app: &AppHandle) -> Div {
     row(role).when(!text.is_empty(), |row| {
         if matches!(role, "Assistant" | "Plan" | "Session") {
@@ -634,7 +765,7 @@ mod tests {
 
     #[test]
     fn parses_visible_markdown_without_turning_other_schemes_into_links() {
-        let blocks = parse("## Title\n\n**Bold** [docs](https://example.org) [local](file:///tmp/example)\n\n```rust\nfn main() {}\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |");
+        let blocks = parse("## Title\n\n**Bold** [docs](https://example.org) [local](file:///tmp/example)\n\n```rust\nfn main() {}\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |", false);
         assert!(matches!(&blocks[0], Block::Text { heading: 2, .. }));
         let Block::Text { text, .. } = &blocks[1] else {
             panic!("expected paragraph")
@@ -650,5 +781,19 @@ mod tests {
         assert!(
             matches!(&blocks[3], Block::Table(rows) if rows.len() == 2 && rows[1][0].text == "1")
         );
+    }
+
+    #[test]
+    fn artifact_links_keep_line_numbers_and_reject_unc_and_script_urls() {
+        assert_eq!(
+            file_link("src/main%20file.rs#L8-L12"),
+            Some(("src/main file.rs".into(), Some((8, 1))))
+        );
+        assert_eq!(
+            file_link("C:/repo/src/lib.rs:9:4"),
+            Some(("C:/repo/src/lib.rs".into(), Some((9, 4))))
+        );
+        assert_eq!(file_link("%5c%5cserver%5cshare%5cfile.txt"), None);
+        assert_eq!(file_link("javascript:alert(1)"), None);
     }
 }

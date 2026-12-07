@@ -1,5 +1,6 @@
 mod acp;
 mod antigravity;
+mod artifact_reader;
 mod attachments;
 mod backend;
 mod changes;
@@ -80,6 +81,12 @@ pub(crate) fn run() -> Result<(), String> {
                 let workspace = cx.new(|cx| {
                     cx.observe_window_appearance(window, |_, _, cx| cx.notify())
                         .detach();
+                    cx.observe_window_activation(window, |workspace, window, cx| {
+                        if window.is_window_active() {
+                            workspace.refresh_artifact(cx);
+                        }
+                    })
+                    .detach();
                     Workspace::new(host, cx)
                 });
                 let focus = workspace.read(cx).focus.clone();
@@ -125,6 +132,7 @@ struct Workspace {
     plan_review: Option<planning::Review>,
     attachment_tasks: HashMap<String, usize>,
     attachment_preview: Option<Entity<files::Image>>,
+    artifacts: artifact_reader::Reader,
     turns: HashMap<String, conversation::ActiveTurn>,
     finished_turns: HashMap<String, (String, String, i64)>,
     saving_sessions: HashSet<String>,
@@ -184,6 +192,7 @@ impl Workspace {
             plan_review: None,
             attachment_tasks: HashMap::new(),
             attachment_preview: None,
+            artifacts: artifact_reader::Reader::default(),
             turns: HashMap::new(),
             finished_turns: HashMap::new(),
             saving_sessions: HashSet::new(),
@@ -262,6 +271,7 @@ impl Workspace {
         this.load_preferences(cx);
         this.load_accounts(cx);
         this.watch_reminders(cx);
+        this.watch_artifact_deletions(cx);
         cx.on_app_quit(|this, cx| {
             let save = this.flush_workspace(cx);
             async move {
@@ -727,6 +737,7 @@ impl Workspace {
                             .child(rich_text::stored_message(
                                 &cache, &key, block, &cwd, &app, &workspace,
                             ))
+                            .children(artifact_reader::cards(&key, block, &workspace))
                             .when(
                                 notes_enabled && index < committed && block["role"] == "assistant",
                                 |row| {
@@ -802,6 +813,7 @@ impl Render for Workspace {
                     this.move_sash(event, cx);
                     this.move_dock_sash(event, window, cx);
                     this.move_sidebar_sash(event, window, cx);
+                    this.move_artifact_sash(event, window, cx);
                 }),
             )
             .on_mouse_up(
@@ -810,6 +822,9 @@ impl Render for Workspace {
                     let sash = this.sash_drag.take().is_some();
                     let dock = this.terminal.finish_resize();
                     if this.nav.sidebar_resize.take().is_some() {
+                        cx.notify();
+                    }
+                    if this.artifacts.finish_resize() {
                         cx.notify();
                     }
                     if sash || dock {
@@ -915,6 +930,14 @@ impl Render for Workspace {
                     this.close_editor_find(window, cx);
                     return;
                 }
+                if !this.settings_open
+                    && !this.show_notes
+                    && this.nav.search.is_none()
+                    && this.artifacts.close()
+                {
+                    cx.notify();
+                    return;
+                }
                 if this.nav.search.is_some()
                     || this.settings_open
                     || this.show_notes
@@ -1017,7 +1040,8 @@ impl Render for Workspace {
                                             .child(self.notes_view(cx)),
                                     )
                                 },
-                            );
+                            )
+                            .children(self.artifact_reader_view(cx));
                         self.layout_with_dock(center, cx)
                     })
                     .children(self.account_menu(cx))

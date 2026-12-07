@@ -49,6 +49,7 @@ pub(super) struct Input {
     scroll: ScrollHandle,
     dragging: bool,
     composer: bool,
+    reveal_location: bool,
     submit_on_enter: bool,
     vertical_x: Option<Pixels>,
     revision: u64,
@@ -110,6 +111,7 @@ impl Input {
             scroll: ScrollHandle::new(),
             dragging: false,
             composer: false,
+            reveal_location: false,
             submit_on_enter: false,
             vertical_x: None,
             revision: 0,
@@ -205,6 +207,26 @@ impl Input {
         self.cursor = range.end;
         self.reveal();
         cx.notify();
+    }
+
+    pub(super) fn select_location(&mut self, line: usize, column: usize, cx: &mut Context<Self>) {
+        let mut lines = self.text.split('\n');
+        let start: usize = lines
+            .by_ref()
+            .take(line.saturating_sub(1))
+            .map(|line| line.len() + 1)
+            .sum();
+        let offset = if let Some(text) = lines.next() {
+            start
+                + text
+                    .char_indices()
+                    .nth(column.saturating_sub(1))
+                    .map_or(text.len(), |(offset, _)| offset)
+        } else {
+            self.text.len()
+        };
+        self.reveal_location = true;
+        self.select(offset..offset, cx);
     }
 
     pub(super) fn replace(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
@@ -1206,8 +1228,18 @@ impl Element for InputElement {
             origin.y += height;
             display_start += line.len() + 1;
         }
-        self.0.update(cx, |input, _| {
-            input.layout = Some((text_bounds, lines, projection))
+        let reveal = self.0.update(cx, |input, _| {
+            input.layout = Some((text_bounds, lines, projection));
+            std::mem::take(&mut input.reveal_location)
         });
+        if reveal {
+            let input = self.0.clone();
+            window.on_next_frame(move |_, cx| {
+                input.update(cx, |input, cx| {
+                    input.reveal();
+                    cx.notify();
+                });
+            });
+        }
     }
 }
