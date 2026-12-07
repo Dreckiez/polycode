@@ -71,6 +71,10 @@ pub(super) enum ComposerOptions {
 }
 
 impl ActiveTurn {
+    pub(super) fn needs_input(&self) -> bool {
+        !self.approvals.is_empty() || !self.questions.is_empty()
+    }
+
     pub(super) fn visible_history_length(&self, length: usize) -> usize {
         self.rewrite
             .as_ref()

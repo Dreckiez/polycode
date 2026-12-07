@@ -1,6 +1,6 @@
 use gpui::{div, prelude::*, Context, Div, Entity, Render, Window};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::{cmp::Reverse, collections::HashMap};
 
 use super::{control, preferences::project_key, Input, Navigation, SessionSummary, Workspace};
 use crate::gpui_frontend::{input::Submit, theme::rgb};
@@ -45,6 +45,8 @@ const COLORS: [(u32, &str); 6] = [
     (0xfde68a, "Yellow"),
     (0xd8b4fe, "Purple"),
 ];
+
+const SESSION_PAGE_SIZE: usize = 40;
 
 impl SessionDrag {
     pub(super) fn new(session: &SessionSummary) -> Self {
@@ -225,25 +227,46 @@ impl Workspace {
                             })),
                     )
                     .child(
-                        control("toggle-session-filter")
+                        control("toggle-session-query")
                             .p_1()
                             .text_xs()
                             .child(if self.nav.session_filter.is_some() {
-                                "Clear filter"
+                                "Close search"
                             } else {
-                                "Filter"
+                                "Search"
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if this.nav.session_filter.take().is_none() {
                                     let filter = cx.new(|cx| Input::new(String::new(), cx));
-                                    cx.observe(&filter, |_, _, cx| cx.notify()).detach();
+                                    cx.observe(&filter, |this, _, cx| {
+                                        this.reset_session_page();
+                                        cx.notify();
+                                    })
+                                    .detach();
                                     filter.read(cx).focus_handle().focus(window, cx);
                                     this.nav.session_filter = Some(filter);
                                 }
+                                this.reset_session_page();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        control("toggle-session-filters")
+                            .p_1()
+                            .text_xs()
+                            .child("Filters")
+                            .when(self.settings.general().session_filters.active(), |button| {
+                                button.bg(rgb(0x324159))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.nav.session_filters_open = !this.nav.session_filters_open;
                                 cx.notify();
                             })),
                     ),
             )
+            .when(self.nav.session_filters_open, |toolbar| {
+                toolbar.child(self.session_filters_view(cx))
+            })
             .when_some(self.nav.session_filter.clone(), |toolbar, filter| {
                 toolbar.child(div().bg(rgb(0x212121)).px_2().rounded_md().child(filter))
             })
@@ -286,16 +309,63 @@ impl Workspace {
             .as_ref()
             .map(|input| input.read(cx).text().trim().to_lowercase())
             .unwrap_or_default();
+        let filters = &self.settings.general().session_filters;
+        let since = filters.from_timestamp();
+        let active_rows: Vec<_> = self
+            .turns
+            .values()
+            .map(|turn| &turn.session)
+            .filter(|session| {
+                session.cwd == self.project && !self.sessions.iter().any(|row| row.id == session.id)
+            })
+            .map(|session| SessionSummary {
+                id: session.id.clone(),
+                cwd: session.cwd.clone(),
+                title: session.title.clone(),
+                model: session.model.clone(),
+                harness: session.harness.clone(),
+                runtime_mode: session.runtime_mode.clone(),
+                provider_session_id: session.provider_session_id.clone(),
+                branch: session.branch.clone(),
+                repo: None,
+                additions: 0,
+                deletions: 0,
+                created_at: 0,
+                updated_at: crate::session_store::now_millis(),
+                archived: false,
+                pinned: false,
+                linked_work_item: session.linked_work_item.clone(),
+            })
+            .collect();
         let mut sessions: Vec<_> = self
             .sessions
             .iter()
+            .chain(&active_rows)
+            .filter(|row| filters.includes(self, row, since))
             .filter(|row| {
                 filter.is_empty()
-                    || row.title.to_lowercase().contains(&filter)
-                    || row.harness.to_lowercase().contains(&filter)
+                    || [
+                        Some(row.title.as_str()),
+                        Some(row.harness.as_str()),
+                        Some(row.model.as_str()),
+                        row.repo.as_deref(),
+                        row.branch.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|field| {
+                        crate::gpui_frontend::app_search::text_rank(field, &filter).is_some()
+                    })
             })
             .collect();
-        sessions.sort_by_key(|row| !row.pinned);
+        sessions.sort_by_key(|&row| (!row.pinned, Reverse(row.updated_at), row.id.as_str()));
+        let active_index = sessions
+            .iter()
+            .position(|row| self.requested_session.as_deref() == Some(row.id.as_str()));
+        let limit = (self.nav.session_page * SESSION_PAGE_SIZE)
+            .max(active_index.map_or(0, |index| index + 1));
+        let more = sessions.len() > limit;
+        sessions.truncate(limit);
         let folders = self.folders();
         let owners: HashMap<_, _> = folders
             .iter()
@@ -316,10 +386,11 @@ impl Workspace {
             }
         }
         let mut sections = Vec::new();
+        let narrowing = !filter.is_empty() || filters.active();
         for folder in folders {
             let children = grouped.remove(folder.id.as_str()).unwrap_or_default();
-            if !children.is_empty() || filter.is_empty() {
-                sections.push(self.session_folder_view(folder, &children, !filter.is_empty(), cx));
+            if !children.is_empty() || !narrowing {
+                sections.push(self.session_folder_view(folder, &children, narrowing, cx));
             }
         }
         sections.extend(
@@ -327,7 +398,22 @@ impl Workspace {
                 .into_iter()
                 .map(|row| self.sidebar_session(row, cx)),
         );
-        if sections.is_empty() && !filter.is_empty() {
+        if more {
+            sections.push(
+                div().child(
+                    control("show-more-sessions")
+                        .w_full()
+                        .p_1()
+                        .text_xs()
+                        .child("Show more sessions")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.nav.session_page = limit.div_ceil(SESSION_PAGE_SIZE) + 1;
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+        if sections.is_empty() && narrowing {
             sections.push(
                 div()
                     .px_2()

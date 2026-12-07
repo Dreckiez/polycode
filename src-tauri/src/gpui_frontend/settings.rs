@@ -190,6 +190,17 @@ impl Workspace {
         );
     }
 
+    pub(super) fn update_session_filters(
+        &mut self,
+        update: impl FnOnce(&mut super::session_filters::Filters),
+        cx: &mut Context<Self>,
+    ) {
+        update(&mut self.settings.preferences.general.session_filters);
+        self.reset_session_page();
+        self.save_preferences(cx);
+        cx.notify();
+    }
+
     pub(super) fn remember_model(&mut self, harness: &str, choice: Choice, cx: &mut Context<Self>) {
         if choice.id.is_empty() {
             return;

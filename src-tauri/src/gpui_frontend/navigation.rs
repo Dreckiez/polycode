@@ -325,6 +325,8 @@ pub(super) struct Navigation {
     folder_editor: Option<session_folders::Editor>,
     folder_menu: Option<String>,
     session_filter: Option<Entity<Input>>,
+    session_filters_open: bool,
+    session_page: usize,
     pub(super) projects_state: HashMap<String, ProjectSurfaces>,
     pub(super) search: Option<SearchView>,
     saved_surfaces: BTreeMap<String, SavedSurfaces>,
@@ -348,6 +350,8 @@ impl Navigation {
             folder_editor: None,
             folder_menu: None,
             session_filter: None,
+            session_filters_open: false,
+            session_page: 1,
             projects_state: HashMap::new(),
             search: None,
             saved_surfaces: BTreeMap::new(),
@@ -675,15 +679,25 @@ impl Navigation {
         self.session_menu = None;
         self.project_menu = false;
         self.session_menu = None;
+        self.session_filters_open = false;
     }
 
     pub(super) fn clear_project_session_controls(&mut self) {
         self.close_folder_controls();
         self.session_filter = None;
+        self.session_page = 1;
     }
 }
 
 impl Workspace {
+    pub(super) fn close_session_filters(&mut self) -> bool {
+        std::mem::take(&mut self.nav.session_filters_open)
+    }
+
+    pub(super) fn reset_session_page(&mut self) {
+        self.nav.session_page = 1;
+    }
+
     pub(super) fn apply_layout(&mut self, mut layout: SavedLayout, cx: &mut Context<Self>) {
         let mut seen = HashSet::new();
         layout.tabs.retain_mut(|tab| {
@@ -1622,6 +1636,11 @@ impl Workspace {
         let show_menu = self.nav.session_menu.as_ref() == Some(&id);
         let pinned = session.pinned;
         let busy = self.turns.contains_key(&id) || self.saving_sessions.contains(&id);
+        let needs_input = self
+            .turns
+            .get(&id)
+            .is_some_and(super::conversation::ActiveTurn::needs_input);
+        let done = self.finished_turns.contains_key(&id);
         let row = control(format!("sidebar-session-{id}"))
             .w_full()
             .py_1p5()
@@ -1635,8 +1654,12 @@ impl Workspace {
                 div()
                     .text_size(super::theme::font_px(11.))
                     .text_color(rgb(0x888888))
-                    .child(if busy {
+                    .child(if needs_input {
+                        "!".into()
+                    } else if busy {
                         "•".into()
+                    } else if done {
+                        "✓".into()
                     } else {
                         provider.chars().next().unwrap_or('·').to_string()
                     }),
@@ -1679,21 +1702,24 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .child(row.flex_1().min_w_0())
-                    .child(
-                        control(format!("session-menu-{menu_id}"))
-                            .p_1()
-                            .child("⋯")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.nav.session_menu = (this.nav.session_menu.as_ref()
-                                    != Some(&menu_id))
-                                .then(|| menu_id.clone());
-                                cx.notify();
-                            })),
-                    ),
+                    .when(session.created_at > 0, |row| {
+                        row.child(
+                            control(format!("session-menu-{menu_id}"))
+                                .p_1()
+                                .child("⋯")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.nav.session_menu = (this.nav.session_menu.as_ref()
+                                        != Some(&menu_id))
+                                    .then(|| menu_id.clone());
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
-            .when(show_menu, |item| {
+            .when(show_menu && session.created_at > 0, |item| {
                 let pin = session.id.clone();
                 let archive = session.id.clone();
+                let archived = session.archived;
                 let rename = session.id.clone();
                 let delete = session.id.clone();
                 let split = session.id.clone();
@@ -1736,9 +1762,9 @@ impl Workspace {
                             .child(
                                 control(format!("archive-{archive}"))
                                     .p_1()
-                                    .child("Archive")
+                                    .child(if archived { "Restore" } else { "Archive" })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.archive_session(archive.clone(), cx)
+                                        this.set_session_archived(archive.clone(), !archived, cx)
                                     })),
                             )
                             .child(
@@ -1772,19 +1798,23 @@ impl Workspace {
         cx.notify();
     }
 
-    fn archive_session(&mut self, id: String, cx: &mut Context<Self>) {
+    fn set_session_archived(&mut self, id: String, archived: bool, cx: &mut Context<Self>) {
         self.nav.session_menu = None;
         if self.turns.contains_key(&id) || self.saving_sessions.contains(&id) {
             return;
         }
         self.request(
             move |app| {
-                session_store::session_set_archived(app.state(), id.clone(), true)?;
+                session_store::session_set_archived(app.state(), id.clone(), archived)?;
                 Ok(id)
             },
-            |this, id, cx| {
-                this.sessions.retain(|session| session.id != id);
-                this.close_pane(&id, cx);
+            move |this, id, cx| {
+                if let Some(session) = this.sessions.iter_mut().find(|session| session.id == id) {
+                    session.archived = archived;
+                }
+                if archived {
+                    this.close_pane(&id, cx);
+                }
             },
             cx,
         );

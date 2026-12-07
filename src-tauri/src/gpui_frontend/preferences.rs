@@ -37,6 +37,7 @@ pub(super) struct General {
     pub(super) unified_diff: bool,
     pub(super) changes_as_tree: bool,
     pub(super) sidebar_order: Vec<super::navigation::Sidebar>,
+    pub(super) session_filters: super::session_filters::Filters,
 }
 
 impl Default for General {
@@ -52,6 +53,7 @@ impl Default for General {
             unified_diff: false,
             changes_as_tree: false,
             sidebar_order: super::navigation::Sidebar::DEFAULT_ORDER.to_vec(),
+            session_filters: super::session_filters::Filters::default(),
         }
     }
 }

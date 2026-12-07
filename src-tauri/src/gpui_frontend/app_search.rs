@@ -277,7 +277,13 @@ impl Workspace {
         let mut rows = Vec::new();
         if scope.shows(Group::Conversation) {
             let mut seen = HashSet::new();
-            let titles = ranked(&self.sessions, |session| text_rank(&session.title, &query));
+            let titles = ranked(&self.sessions, |session| {
+                if session.archived {
+                    None
+                } else {
+                    text_rank(&session.title, &query)
+                }
+            });
             let saved = search
                 .hits
                 .iter()
@@ -542,7 +548,7 @@ fn ranked<T>(items: &[T], rank: impl Fn(&T) -> Option<i32>) -> Vec<&T> {
     matches.into_iter().map(|(_, item)| item).collect()
 }
 
-fn text_rank(text: &str, query: &str) -> Option<i32> {
+pub(super) fn text_rank(text: &str, query: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
     }

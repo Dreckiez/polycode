@@ -33,6 +33,7 @@ mod recovery;
 mod release_update;
 mod reminder_view;
 mod rich_text;
+mod session_filters;
 mod session_review;
 mod settings;
 mod sound;
@@ -394,10 +395,7 @@ impl Workspace {
                 if this.project != project {
                     return;
                 }
-                this.sessions = sessions
-                    .into_iter()
-                    .filter(|session| !session.archived)
-                    .collect();
+                this.sessions = sessions;
                 this.nav.refresh_titles(&this.sessions);
                 let selected = selected
                     .filter(|id| {
@@ -407,7 +405,12 @@ impl Workspace {
                     .or_else(|| this.nav.first_session(&project))
                     .or_else(|| {
                         auto_open
-                            .then(|| this.sessions.first().map(|session| session.id.clone()))
+                            .then(|| {
+                                this.sessions
+                                    .iter()
+                                    .find(|session| !session.archived)
+                                    .map(|session| session.id.clone())
+                            })
                             .flatten()
                     });
                 if let Some(selected) = selected.filter(|_| this.requested_session.is_none()) {
@@ -961,7 +964,10 @@ impl Render for Workspace {
                     cx.notify();
                     return;
                 }
-                if this.nav.cancel_session_rename() || this.nav.close_folder_controls() {
+                if this.nav.cancel_session_rename()
+                    || this.nav.close_folder_controls()
+                    || this.close_session_filters()
+                {
                     cx.notify();
                     return;
                 }

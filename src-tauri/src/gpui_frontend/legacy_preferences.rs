@@ -30,6 +30,8 @@ const KEYS: &[&str] = &[
     "polycode.diffViewer",
     "polycode.changesView",
     "polycode.sidebarTabOrder",
+    "polycode.sessionSidebarFilters",
+    "polycode.sessionsShowArchived",
     "polycode.themePreset",
     "polycode.colorScheme",
     "polycode.uiScale",
@@ -212,6 +214,13 @@ fn convert(items: &Items) -> Preferences {
     result.general.notifications = matches!(text("polycode.notifications"), Some("1" | "true"));
     result.general.unified_diff = text("polycode.diffViewer") == Some("unified");
     result.general.changes_as_tree = text("polycode.changesView") == Some("tree");
+    result.general.session_filters = json("polycode.sessionSidebarFilters")
+        .and_then(|filters| serde_json::from_value(filters).ok())
+        .unwrap_or_else(|| {
+            super::session_filters::Filters::legacy(
+                text("polycode.sessionsShowArchived") == Some("1"),
+            )
+        });
     if let Some(order) =
         json("polycode.sidebarTabOrder").and_then(|value| value.as_array().cloned())
     {
