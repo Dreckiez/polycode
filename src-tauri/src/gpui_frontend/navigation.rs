@@ -15,6 +15,7 @@ use serde_json::Value;
 use tauri::Manager;
 
 use super::{
+    app_search::SearchView,
     control,
     dock::{self, Dock},
     files::{EditorState, FileGroup, Files},
@@ -22,10 +23,7 @@ use super::{
     panes::{Direction, Pane, Surface},
     preferences, Workspace,
 };
-use crate::fs::{self, ProjectFile};
-use crate::session_store::{
-    self, SessionRecord, SessionSearchHit, SessionSearchOptions, SessionSummary,
-};
+use crate::session_store::{self, SessionRecord, SessionSummary};
 
 #[path = "session_actions.rs"]
 mod session_actions;
@@ -43,6 +41,9 @@ actions!(
         ToggleTerminal,
         Search,
         FindFile,
+        SearchPrevious,
+        SearchNext,
+        PickSearchResult,
         RecentModels,
         RecentModelPrevious,
         RecentModelNext,
@@ -72,6 +73,9 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-j", ToggleTerminal, Some("PolyCode")),
         KeyBinding::new("ctrl-k", Search, Some("PolyCode")),
         KeyBinding::new("ctrl-p", FindFile, Some("PolyCode")),
+        KeyBinding::new("up", SearchPrevious, Some("AppSearch")),
+        KeyBinding::new("down", SearchNext, Some("AppSearch")),
+        KeyBinding::new("enter", PickSearchResult, Some("AppSearch")),
         KeyBinding::new("ctrl-.", RecentModels, Some("PolyCode")),
         KeyBinding::new("up", RecentModelPrevious, Some("RecentModels")),
         KeyBinding::new("down", RecentModelNext, Some("RecentModels")),
@@ -324,14 +328,6 @@ pub(super) struct Navigation {
     pub(super) projects_state: HashMap<String, ProjectSurfaces>,
     pub(super) search: Option<SearchView>,
     saved_surfaces: BTreeMap<String, SavedSurfaces>,
-}
-
-pub(super) struct SearchView {
-    pub(super) input: Entity<Input>,
-    hits: Vec<SessionSearchHit>,
-    files: Option<Vec<ProjectFile>>,
-    request: u64,
-    submitted: bool,
 }
 
 impl Navigation {
@@ -1195,206 +1191,6 @@ impl Workspace {
         }
         self.queue_layout_save(cx);
         cx.notify();
-    }
-
-    pub(super) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self
-            .nav
-            .search
-            .as_ref()
-            .is_some_and(|search| search.files.is_none())
-        {
-            self.nav.search = Some(SearchView {
-                input: cx.new(|cx| Input::new(String::new(), cx)),
-                hits: Vec::new(),
-                files: None,
-                request: 0,
-                submitted: false,
-            });
-        }
-        if let Some(search) = &self.nav.search {
-            search.input.read(cx).focus_handle().focus(window, cx);
-        }
-        cx.notify();
-    }
-
-    pub(super) fn open_file_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.nav.close_overlays();
-        let input = cx.new(|cx| Input::new(String::new(), cx));
-        cx.observe(&input, |_, _, cx| cx.notify()).detach();
-        input.read(cx).focus_handle().focus(window, cx);
-        self.nav.search = Some(SearchView {
-            input: input.clone(),
-            hits: Vec::new(),
-            files: Some(Vec::new()),
-            request: 0,
-            submitted: false,
-        });
-        let project = self.project.clone();
-        self.request(
-            move |_| fs::list_project_files_sync(&project),
-            move |this, files, _| {
-                if let Some(search) = this
-                    .nav
-                    .search
-                    .as_mut()
-                    .filter(|search| search.input == input)
-                {
-                    search.files = Some(files);
-                    search.submitted = true;
-                }
-            },
-            cx,
-        );
-        cx.notify();
-    }
-
-    fn search_sessions(&mut self, cx: &mut Context<Self>) {
-        let Some(search) = self.nav.search.as_mut() else {
-            return;
-        };
-        let query = search.input.read(cx).text().trim().to_owned();
-        if query.is_empty() {
-            return;
-        }
-        search.request += 1;
-        let request = search.request;
-        let input = search.input.clone();
-        self.request(
-            move |app| {
-                session_store::session_search(
-                    app.state(),
-                    SessionSearchOptions {
-                        query,
-                        cwd: None,
-                        include_archived: false,
-                    },
-                )
-            },
-            move |this, result, _| {
-                if let Some(search) = this.nav.search.as_mut() {
-                    if search.request == request && search.input == input {
-                        search.hits = result.hits;
-                        search.submitted = true;
-                    }
-                }
-            },
-            cx,
-        );
-    }
-
-    pub(super) fn search_view(&self, cx: &mut Context<Self>) -> Div {
-        let Some(search) = &self.nav.search else {
-            return div();
-        };
-        let query = search.input.read(cx).text().trim().to_ascii_lowercase();
-        let file_picker = search.files.is_some();
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_5()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().text_lg().flex_1().child(if file_picker {
-                        "Open file"
-                    } else {
-                        "Search sessions"
-                    }))
-                    .child(control("close-search").child("Close").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.nav.close_overlays();
-                            cx.notify();
-                        },
-                    ))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .p_2()
-                            .rounded_md()
-                            .bg(rgb(0x242424))
-                            .child(search.input.clone()),
-                    )
-                    .when(!file_picker, |row| {
-                        row.child(
-                            control("run-search")
-                                .child("Search")
-                                .on_click(cx.listener(|this, _, _, cx| this.search_sessions(cx))),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .id("search-results")
-                    .overflow_y_scroll()
-                    .flex_1()
-                    .min_h_0()
-                    .when(
-                        !file_picker && search.submitted && search.hits.is_empty(),
-                        |view| {
-                            view.child(
-                                div()
-                                    .p_3()
-                                    .text_color(rgb(0x999999))
-                                    .child("No matching sessions"),
-                            )
-                        },
-                    )
-                    .when_some(search.files.as_ref(), |view, files| {
-                        let mut matches = files
-                            .iter()
-                            .filter(|file| file.relative.to_ascii_lowercase().contains(&query))
-                            .peekable();
-                        view.when(matches.peek().is_none(), |view| {
-                            view.child(div().p_3().child(if search.submitted {
-                                "No matching files"
-                            } else {
-                                "Indexing files…"
-                            }))
-                        })
-                        .children(matches.take(150).enumerate().map(|(index, file)| {
-                            let path = file.path.clone();
-                            control(("quick-file", index))
-                                .w_full()
-                                .truncate()
-                                .child(file.relative.clone())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_file(path.clone(), cx)
-                                }))
-                        }))
-                    })
-                    .children(search.hits.iter().enumerate().map(|(index, hit)| {
-                        let id = hit.session_id.clone();
-                        let project = hit.cwd.clone();
-                        control(("search-hit", index))
-                            .w_full()
-                            .child(div().truncate().child(hit.title.clone()))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(0x999999))
-                                    .truncate()
-                                    .child(hit.preview.clone()),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.project == project {
-                                    this.open_session(id.clone(), cx);
-                                } else {
-                                    this.open_project(project.clone(), Some(id.clone()), cx);
-                                }
-                            }))
-                    })),
-            )
     }
 
     pub(super) fn title_tabs(&self, cx: &mut Context<Self>) -> Div {

@@ -902,7 +902,7 @@ fn like_pattern(query: &str) -> String {
     out
 }
 
-fn block_hits(blocks: &Value, needle: &str) -> Vec<(String, String, String)> {
+pub(crate) fn block_hits(blocks: &Value, needle: &str) -> Vec<(String, String, String)> {
     let Some(items) = blocks.as_array() else {
         return Vec::new();
     };

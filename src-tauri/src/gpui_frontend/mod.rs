@@ -1,5 +1,6 @@
 mod acp;
 mod antigravity;
+mod app_search;
 mod artifact_reader;
 mod attachments;
 mod backend;
