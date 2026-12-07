@@ -630,6 +630,7 @@ impl Workspace {
             provider,
             update.clone(),
             outbound,
+            self.settings.disabled_skills().to_vec(),
             cx.background_executor().clone(),
         );
         let id = id.to_owned();

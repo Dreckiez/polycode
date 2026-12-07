@@ -453,6 +453,7 @@ impl Workspace {
     }
 
     pub(super) fn load_skills(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_skill_commands();
         if self.settings.skill_filter.is_none() {
             let filter = cx.new(|cx| Input::new(String::new(), cx));
             cx.observe(&filter, |_, _, cx| cx.notify()).detach();
@@ -532,6 +533,7 @@ impl Workspace {
         } else {
             disabled.push(path.to_owned());
         }
+        self.invalidate_skill_commands();
         self.save_preferences(cx);
         cx.notify();
     }

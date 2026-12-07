@@ -98,6 +98,9 @@ impl Settings {
     pub(super) fn favorite_models(&self) -> &[String] {
         &self.preferences.favorite_models
     }
+    pub(super) fn disabled_skills(&self) -> &[String] {
+        &self.preferences.disabled_skills
+    }
     pub(super) fn recent_models(&self) -> &[super::models::Recent] {
         &self.preferences.recent_models
     }

@@ -37,6 +37,7 @@ mod rich_text;
 mod session_filters;
 mod session_review;
 mod settings;
+mod skill_commands;
 mod sound;
 mod source_control;
 mod syntax;

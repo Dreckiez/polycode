@@ -204,6 +204,7 @@ pub(super) struct Child {
     commands: Sender<Message>,
     provider: Provider,
     cwd: Option<String>,
+    disabled_skills: Vec<String>,
     running: bool,
     streaming: bool,
 }
@@ -247,6 +248,7 @@ impl Child {
                 commands: commands.clone(),
                 provider,
                 cwd: None,
+                disabled_skills: Vec::new(),
                 running: false,
                 streaming: false,
             },
@@ -292,6 +294,13 @@ impl Child {
             if let Some(cwd) = &self.cwd {
                 super::mentions::expand_files(cwd, &mut prompt.text, prompt.mention_index.take())
                     .await;
+                super::skill_commands::expand(
+                    cwd,
+                    self.provider,
+                    &self.disabled_skills,
+                    &mut prompt.text,
+                )
+                .await;
             }
         }
         Ok(message)
@@ -349,9 +358,11 @@ pub(super) fn start(
     provider: Provider,
     session: SessionUpsert,
     mut prompt: Prompt,
+    disabled_skills: Vec<String>,
     executor: gpui::BackgroundExecutor,
 ) -> (Turn, Receiver<Result<Event, String>>) {
-    let (child, turn) = Child::new(app, provider);
+    let (mut child, turn) = Child::new(app, provider);
+    child.disabled_skills = disabled_skills;
     let (events, delivered) = async_channel::unbounded();
     tauri::async_runtime::spawn(async move {
         match harness::provider_account_dir(
@@ -374,6 +385,8 @@ pub(super) fn start(
         let cwd = session.worktree_cwd.as_ref().unwrap_or(&session.cwd);
         prompt.load_note_mentions(child.app.clone()).await;
         super::mentions::expand_files(cwd, &mut prompt.text, prompt.mention_index.take()).await;
+        super::skill_commands::expand(cwd, provider, &child.disabled_skills, &mut prompt.text)
+            .await;
         if !prompt.compacts_context() && !cwd.is_empty() && cwd != "~" {
             let _ = crate::checkpoint::session_checkpoint_ensure(
                 child.app.state(),

@@ -23,6 +23,7 @@ const MAX_QUERY: usize = 120;
 struct Token {
     range: Range<usize>,
     query: String,
+    marker: char,
 }
 
 #[derive(Clone)]
@@ -141,6 +142,10 @@ pub(super) struct State {
     notes: Vec<Entry>,
     loading_notes: bool,
     notes_loaded: bool,
+    commands: Option<Vec<Entry>>,
+    commands_loading: bool,
+    commands_provider: Option<super::provider::Provider>,
+    commands_revision: u64,
 }
 
 struct Picker {
@@ -165,14 +170,23 @@ impl State {
             return;
         };
         let query = picker.token.query.trim_end_matches('/').to_lowercase();
+        let is_file = picker.token.marker == '@';
         let files = self
             .files
             .as_ref()
+            .filter(|_| is_file)
             .into_iter()
             .flat_map(|index| &index.entries);
-        let notes = self.notes.iter().filter(|_| show_notes);
+        let notes = self.notes.iter().filter(|_| is_file && show_notes);
+        let commands = self
+            .commands
+            .as_ref()
+            .filter(|_| !is_file)
+            .into_iter()
+            .flatten();
         let mut ranked: Vec<_> = files
             .chain(notes)
+            .chain(commands)
             .filter_map(|entry| {
                 let score = if query.is_empty() {
                     (60 - entry.detail.matches('/').count().min(60) as i32)
@@ -254,7 +268,9 @@ impl Workspace {
             self.mentions.project.clone_from(&cwd);
             self.mentions.files = None;
             self.mentions.indexing = false;
+            self.invalidate_skill_commands();
         }
+        let command = token.marker == '/';
         self.mentions.active = Some(Picker {
             session: id.into(),
             token,
@@ -263,6 +279,17 @@ impl Workspace {
             scroll: ScrollHandle::new(),
         });
         let show_notes = self.settings.general().notes_enabled;
+        if command {
+            let provider = self.session_cache.get(id).and_then(|session| {
+                super::provider::Provider::parse(self.composer_harness(session))
+            });
+            if let Some(provider) = provider {
+                self.load_skill_commands(cwd, provider, cx);
+                self.mentions.rank(show_notes);
+                cx.notify();
+            }
+            return;
+        }
         if !cwd.is_empty() && cwd != "~" && self.mentions.files.is_none() && !self.mentions.indexing
         {
             self.mentions.indexing = true;
@@ -321,6 +348,57 @@ impl Workspace {
         self.mentions.notes_loaded = false;
     }
 
+    pub(super) fn invalidate_skill_commands(&mut self) {
+        self.mentions.commands = None;
+        self.mentions.commands_loading = false;
+        self.mentions.commands_revision = self.mentions.commands_revision.wrapping_add(1);
+    }
+
+    fn load_skill_commands(
+        &mut self,
+        cwd: String,
+        provider: super::provider::Provider,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mentions.commands_provider != Some(provider) {
+            self.invalidate_skill_commands();
+            self.mentions.commands_provider = Some(provider);
+        }
+        if self.mentions.commands_loading || self.mentions.commands.is_some() {
+            return;
+        }
+        self.mentions.commands_loading = true;
+        let disabled = self.settings.disabled_skills().to_vec();
+        let revision = self.mentions.commands_revision;
+        let app = self.backend.clone();
+        let executor = cx.background_executor().clone();
+        let work = tauri::async_runtime::spawn(super::skill_commands::commands(
+            app, cwd, provider, disabled, executor,
+        ));
+        cx.spawn(async move |view, cx| {
+            let commands = work.await.unwrap_or_default();
+            let _ = view.update(cx, |this, cx| {
+                if revision == this.mentions.commands_revision {
+                    this.mentions.commands_loading = false;
+                    this.mentions.commands = Some(
+                        commands
+                            .into_iter()
+                            .map(|(name, description)| Entry {
+                                label: name.clone(),
+                                name: format!("/{name}"),
+                                detail: description,
+                                note: false,
+                            })
+                            .collect(),
+                    );
+                    this.mentions.rank(this.settings.general().notes_enabled);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn with_mentions(
         &self,
         field: impl IntoElement,
@@ -362,7 +440,13 @@ impl Workspace {
                     .rounded_md()
                     .when(picker.rows.is_empty(), |view| {
                         view.child(div().px_2().py_1().text_xs().child(
-                            if self.mentions.indexing || self.mentions.loading_notes {
+                            if picker.token.marker == '/' {
+                                if self.mentions.commands_loading {
+                                    "Loading commands and skills…"
+                                } else {
+                                    "No matching commands or skills"
+                                }
+                            } else if self.mentions.indexing || self.mentions.loading_notes {
                                 "Indexing files and notes…"
                             } else {
                                 "No matching files or notes"
@@ -429,7 +513,11 @@ impl Workspace {
             token.range.end += 1;
         }
         input.update(cx, |field, cx| {
-            field.replace(token.range, &format!("@{} ", entry.label), cx)
+            field.replace(
+                token.range,
+                &format!("{}{} ", token.marker, entry.label),
+                cx,
+            )
         });
         input.read(cx).focus_handle().focus(window, cx);
         cx.notify();
@@ -497,8 +585,19 @@ fn token_at(text: &str, cursor: usize) -> Option<Token> {
         .rmatch_indices(char::is_whitespace)
         .next()
         .map_or(0, |(at, whitespace)| at + whitespace.len());
-    let query = before[start..].strip_prefix('@')?;
-    if query.contains('@') || query.chars().count() > MAX_QUERY || quoted(text, start) {
+    let marker = before[start..].chars().next()?;
+    if !matches!(marker, '@' | '/') {
+        return None;
+    }
+    let query = &before[start + 1..];
+    if query.contains('@')
+        || query.chars().count() > MAX_QUERY
+        || quoted(text, start)
+        || marker == '/'
+            && !query.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b':' | b'.' | b'_')
+            })
+    {
         return None;
     }
     let end = text[cursor..]
@@ -507,10 +606,11 @@ fn token_at(text: &str, cursor: usize) -> Option<Token> {
     Some(Token {
         range: start..end,
         query: query.to_owned(),
+        marker,
     })
 }
 
-fn quoted(text: &str, position: usize) -> bool {
+pub(super) fn quoted(text: &str, position: usize) -> bool {
     let line = text[..position].rsplit('\n').next().unwrap_or_default();
     let content = line.trim_start_matches(' ');
     line.len() - content.len() <= 3 && content.starts_with('>')
