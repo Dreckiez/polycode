@@ -341,6 +341,7 @@ pub(super) async fn run(
                 let target = prompt
                     .rewrite
                     .as_ref()
+                    .and_then(|target| target.provider_turn.as_deref())
                     .ok_or("The edited turn target is missing")?;
                 let latest = message["result"]["data"]
                     .as_array()
@@ -351,15 +352,13 @@ pub(super) async fn run(
                             items.iter().any(|item| item["type"] == "userMessage")
                         })
                     });
-                if latest.and_then(|turn| turn["id"].as_str())
-                    != Some(target.provider_turn.as_str())
-                {
+                if latest.and_then(|turn| turn["id"].as_str()) != Some(target) {
                     return Err(
                         "The latest Codex turn no longer matches the message being edited".into(),
                     );
                 }
                 write(json!({"id":5,"method":"thread/revert","params":{
-                    "threadId":thread_id,"beforeTurnId":target.provider_turn
+                    "threadId":thread_id,"beforeTurnId":target
                 }}))?;
             }
             Some(5) if replacement.is_some() => {

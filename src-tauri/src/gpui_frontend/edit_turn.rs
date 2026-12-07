@@ -14,8 +14,28 @@ use crate::session_store::SessionRecord;
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Target {
     pub(super) block: String,
-    pub(super) provider_turn: String,
+    pub(super) provider_turn: Option<String>,
     pub(super) start: usize,
+}
+
+impl Target {
+    pub(super) fn matches_message(
+        &self,
+        blocks: &Value,
+        provider_id: &str,
+        provider_text: &str,
+    ) -> bool {
+        if let Some(expected) = &self.provider_turn {
+            return expected == provider_id;
+        }
+        let original = blocks.as_array().and_then(|blocks| {
+            blocks
+                .iter()
+                .find(|block| block["id"] == self.block)
+                .and_then(|block| block["text"].as_str())
+        });
+        original.is_some_and(|text| !text.is_empty() && text == provider_text)
+    }
 }
 
 pub(super) struct Edit {
@@ -42,7 +62,11 @@ impl Edit {
 }
 
 fn editable(session: &SessionRecord) -> Option<(Target, &Value)> {
-    if session.harness != "codex" || session.provider_session_id.is_none() {
+    if !matches!(
+        session.harness.as_str(),
+        "codex" | "pi" | "omp" | "opencode"
+    ) || session.provider_session_id.is_none()
+    {
         return None;
     }
     let blocks = session.blocks.as_array()?;
@@ -59,23 +83,26 @@ fn editable(session: &SessionRecord) -> Option<(Target, &Value)> {
     {
         return None;
     }
-    let provider_turn = block["providerTurnId"].as_str()?;
+    let provider_turn = block["providerTurnId"].as_str();
     let mut start = last;
-    for index in (0..last).rev() {
-        let earlier = &blocks[index];
-        if earlier["role"] == "user" {
-            if earlier["providerTurnId"] != provider_turn {
-                break;
-            }
-            if earlier["internal"] != true && earlier["draft"] != true {
-                start = index;
+    if session.harness == "codex" {
+        let id = provider_turn?;
+        for index in (0..last).rev() {
+            let earlier = &blocks[index];
+            if earlier["role"] == "user" {
+                if earlier["providerTurnId"] != id {
+                    break;
+                }
+                if earlier["internal"] != true && earlier["draft"] != true {
+                    start = index;
+                }
             }
         }
     }
     Some((
         Target {
             block: block["id"].as_str()?.to_owned(),
-            provider_turn: provider_turn.to_owned(),
+            provider_turn: provider_turn.map(str::to_owned),
             start,
         },
         block,

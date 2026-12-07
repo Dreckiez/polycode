@@ -86,6 +86,7 @@ impl Provider {
 
 pub(super) enum Event {
     Thread(String),
+    PromptAccepted,
     TurnStarted(String),
     Rewound,
     Text {

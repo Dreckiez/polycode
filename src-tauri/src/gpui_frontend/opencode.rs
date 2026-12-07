@@ -35,6 +35,7 @@ struct Conversation<'a> {
     parents: HashMap<String, Option<String>>,
     prompt_options: Value,
     planning: bool,
+    user_message_seen: bool,
 }
 
 #[derive(Default)]
@@ -146,14 +147,6 @@ pub(super) async fn run(
         })
         .await;
     }
-    child.open_stream(client.url("/event")?, client.headers(false))?;
-    if !wait_for_events(&child)
-        .with_timeout(Duration::from_secs(10), &executor)
-        .await
-        .map_err(|_| "Timed out connecting to OpenCode events")??
-    {
-        return Ok(());
-    }
     let agent = if prompt.planning {
         "plan"
     } else if prompt.approved_plan.is_some() {
@@ -180,6 +173,34 @@ pub(super) async fn run(
     }
     let prompt_options = body.clone();
     body["parts"] = json!(prompt.opencode());
+    if let Some(target) = &prompt.rewrite {
+        let messages = client
+            .request("GET", &route("session", &thread, Some("message")), None)
+            .await?;
+        let (id, text) = latest_user_message(&messages)
+            .ok_or("OpenCode did not expose a user message to edit")?;
+        if !target.matches_message(&session.blocks, id, text) {
+            return Err(
+                "The latest OpenCode turn no longer matches the message being edited".into(),
+            );
+        }
+        client
+            .request(
+                "POST",
+                &route("session", &thread, Some("revert")),
+                Some(json!({"messageID":id})),
+            )
+            .await?;
+        let _ = events.try_send(Ok(Event::Rewound));
+    }
+    child.open_stream(client.url("/event")?, client.headers(false))?;
+    if !wait_for_events(&child)
+        .with_timeout(Duration::from_secs(10), &executor)
+        .await
+        .map_err(|_| "Timed out connecting to OpenCode events")??
+    {
+        return Ok(());
+    }
     client
         .request(
             "POST",
@@ -187,6 +208,7 @@ pub(super) async fn run(
             Some(body),
         )
         .await?;
+    let _ = events.try_send(Ok(Event::PromptAccepted));
     Conversation {
         client,
         child,
@@ -199,6 +221,7 @@ pub(super) async fn run(
         parents: HashMap::new(),
         prompt_options,
         planning: prompt.planning,
+        user_message_seen: false,
     }
     .listen()
     .await
@@ -398,6 +421,10 @@ impl Conversation<'_> {
             }
             "message.updated" => {
                 if let Some(id) = info["id"].as_str() {
+                    if !self.user_message_seen && info["role"] == "user" {
+                        self.user_message_seen = true;
+                        self.emit(Event::TurnStarted(id.to_owned()));
+                    }
                     let assistant = info["role"] == "assistant" && info["agent"] != "compaction";
                     self.messages.insert(id.to_owned(), assistant);
                     if assistant {
@@ -664,6 +691,24 @@ async fn wait_for_events(child: &Child) -> Result<bool, String> {
         }
     }
     Err("OpenCode closed before connecting to its event stream".into())
+}
+
+fn latest_user_message(messages: &Value) -> Option<(&str, &str)> {
+    messages.as_array()?.iter().rev().find_map(|message| {
+        let info = &message["info"];
+        if info["role"] != "user" {
+            return None;
+        }
+        let id = info["id"].as_str().or_else(|| message["id"].as_str())?;
+        let text = message["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|part| part["type"] == "text" && part["synthetic"] != true)
+            .and_then(|part| part["text"].as_str())
+            .unwrap_or_default();
+        Some((id, text))
+    })
 }
 
 fn permission_rules(mode: &str) -> Value {

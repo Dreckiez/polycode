@@ -31,6 +31,7 @@ pub(super) struct ActiveTurn {
     pub(super) steering: Vec<QueuedMessage>,
     planning: bool,
     compacting: bool,
+    prompt_accepted: bool,
     provider_turn_id: Option<String>,
     approved_plan: Option<String>,
     journal: super::recovery::Recovery,
@@ -138,7 +139,9 @@ impl ActiveTurn {
                     rewrite.rewound = true;
                 }
             }
+            provider::Event::PromptAccepted => self.prompt_accepted = true,
             provider::Event::TurnStarted(id) => {
+                self.prompt_accepted = true;
                 if !self.compacting {
                     if let Some(prompt) = self
                         .session
@@ -516,6 +519,7 @@ impl Workspace {
                 steering: Vec::new(),
                 planning: prompt.planning,
                 compacting,
+                prompt_accepted: false,
                 provider_turn_id: None,
                 approved_plan: prompt.approved_plan.clone(),
                 journal,
@@ -601,7 +605,7 @@ impl Workspace {
                     rewrite.prompt.attachments,
                     cx,
                 );
-            } else if turn.provider_turn_id.is_none() && turn.interrupted {
+            } else if !turn.prompt_accepted && turn.interrupted {
                 if let Some(blocks) = turn.session.blocks.as_array_mut() {
                     blocks.truncate(rewrite.target.start);
                 }
@@ -736,7 +740,9 @@ impl Workspace {
             queue.messages.push_back(pending);
             self.error = Some(format!("Follow-up queued. {error}"));
         } else {
-            let provider_turn_id = turn.provider_turn_id.clone();
+            let provider_turn_id = (turn.session.harness == "codex")
+                .then(|| turn.provider_turn_id.clone())
+                .flatten();
             let item = turn.item(id.to_owned(), "user");
             let mut message = user_message(&pending.prompt);
             if let Some(turn) = provider_turn_id {

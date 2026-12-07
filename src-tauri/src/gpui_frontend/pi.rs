@@ -91,6 +91,7 @@ pub(super) async fn run(
             provider,
             session.provider_session_id.as_deref(),
             &session.model_settings,
+            &session.blocks,
             prompt,
         )
         .await;
@@ -107,16 +108,11 @@ impl Rpc<'_> {
         provider: Provider,
         resumed: Option<&str>,
         settings: &Value,
+        blocks: &Value,
         prompt: Prompt,
     ) -> Result<(), String> {
         let state = self.command(json!({"type":"get_state"})).await?;
-        let session_id = state["sessionId"].as_str().filter(|id| {
-            !id.is_empty()
-                && id
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-        });
-        if let Some(id) = session_id {
+        if let Some(id) = session_id(&state) {
             if resumed.is_some_and(|resumed| resumed != id) {
                 return Err("The provider did not resume the selected conversation".into());
             }
@@ -161,7 +157,27 @@ impl Rpc<'_> {
             });
             return Ok(());
         }
-        let request = self.write_command(prompt.pi().await)?;
+        let command = prompt.pi().await;
+        let submitted_text = command["message"].as_str().unwrap_or_default().to_owned();
+        if let Some(target) = &prompt.rewrite {
+            let messages = self.command(json!({"type":"get_fork_messages"})).await?;
+            let (entry, text) = latest_user_message(&messages)
+                .ok_or("The provider did not expose a user message to edit")?;
+            if !target.matches_message(blocks, entry, text) {
+                return Err(
+                    "The latest provider turn no longer matches the message being edited".into(),
+                );
+            }
+            let fork = self.command(json!({"type":"fork","entryId":entry})).await?;
+            if fork["cancelled"] == true {
+                return Err("The provider cancelled the edit".into());
+            }
+            let state = self.command(json!({"type":"get_state"})).await?;
+            let id = session_id(&state).ok_or("The provider did not confirm the forked session")?;
+            self.emit(Event::Thread(id.to_owned()));
+            self.emit(Event::Rewound);
+        }
+        let request = self.write_command(command)?;
         self.prompt_running = true;
         let mut error = None;
         let mut retrying = false;
@@ -181,10 +197,14 @@ impl Rpc<'_> {
                         .into());
                 }
                 if frame["agentInvoked"] == false || frame["data"]["agentInvoked"] == false {
+                    self.emit(Event::PromptAccepted);
                     return Ok(());
                 }
             }
             match kind {
+                "message_start" if message["role"] == "user" => {
+                    self.emit(Event::PromptAccepted);
+                }
                 "message_update" => {
                     let update = &frame["assistantMessageEvent"];
                     let role = match update["type"].as_str() {
@@ -269,6 +289,14 @@ impl Rpc<'_> {
                     && !compacting)
             {
                 self.prompt_running = false;
+                self.emit(Event::PromptAccepted);
+                if let Ok(messages) = self.command(json!({"type":"get_fork_messages"})).await {
+                    if let Some((entry, text)) = latest_user_message(&messages) {
+                        if text == submitted_text {
+                            self.emit(Event::TurnStarted(entry.to_owned()));
+                        }
+                    }
+                }
                 if let Some(error) = error {
                     return Err(error);
                 }
@@ -527,6 +555,26 @@ impl Rpc<'_> {
     fn emit(&self, event: Event) {
         let _ = self.events.try_send(Ok(event));
     }
+}
+
+fn session_id(state: &Value) -> Option<&str> {
+    state["sessionId"].as_str().filter(|id| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    })
+}
+
+fn latest_user_message(messages: &Value) -> Option<(&str, &str)> {
+    messages["messages"]
+        .as_array()?
+        .iter()
+        .rev()
+        .find_map(|row| {
+            let id = row["entryId"].as_str().filter(|id| !id.is_empty())?;
+            Some((id, row["text"].as_str().unwrap_or_default()))
+        })
 }
 
 fn content(value: &Value, field: &str) -> String {
