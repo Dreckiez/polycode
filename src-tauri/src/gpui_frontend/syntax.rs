@@ -382,6 +382,24 @@ pub(super) fn highlighted(text: String, spans: &[Span]) -> StyledText {
     }))
 }
 
+pub(super) fn highlighted_line(source: &str, range: Range<usize>, spans: &[Span]) -> StyledText {
+    let first = spans.partition_point(|span| span.bytes.end <= range.start);
+    let highlights = spans[first..]
+        .iter()
+        .take_while(|span| span.bytes.start < range.end)
+        .map(|span| {
+            (
+                span.bytes.start.saturating_sub(range.start)
+                    ..span.bytes.end.min(range.end) - range.start,
+                HighlightStyle {
+                    color: Some(span.color().into()),
+                    ..Default::default()
+                },
+            )
+        });
+    StyledText::new(source[range.clone()].to_owned()).with_highlights(highlights)
+}
+
 fn token_style(class: &str) -> Option<(&'static str, u32)> {
     Some(match class {
         "var(--syntax-keyword)" => ("keyword", 0xc586c0),

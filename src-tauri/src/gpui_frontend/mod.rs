@@ -6,6 +6,7 @@ mod changes;
 mod claude;
 mod codex;
 mod conversation;
+mod diff_review;
 mod dock;
 mod edit_turn;
 mod editor_search;

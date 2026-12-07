@@ -230,6 +230,27 @@ impl Workspace {
                 )),
             )
             .child(
+                setting("Diff view", "Choose the layout for working-tree changes.").child(
+                    div().flex().gap_1().children(
+                        [("Editor", false), ("Unified", true)].into_iter().map(
+                            |(label, unified)| {
+                                control(format!("diff-view-{label}"))
+                                    .p_1()
+                                    .when(settings.unified_diff == unified, |button| {
+                                        button.bg(rgb(0x324159))
+                                    })
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.preferences.general.unified_diff = unified;
+                                        this.save_preferences(cx);
+                                        cx.notify();
+                                    }))
+                            },
+                        ),
+                    ),
+                ),
+            )
+            .child(
                 setting(
                     "Follow-up behavior",
                     "Choose what happens when you send while an agent is working.",

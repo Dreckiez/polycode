@@ -7,12 +7,18 @@ use std::sync::{
 
 use super::{
     control,
+    diff_review::Review,
     syntax::{self, Span},
     Workspace,
 };
 use crate::fs::{self, GitDiffIndex, GitFileDiff};
 
-pub(super) struct Diff {
+pub(super) enum Diff {
+    Comparison(Box<Comparison>),
+    Review(Review),
+}
+
+pub(super) struct Comparison {
     pub(super) path: String,
     pub(super) staged: bool,
     revision: Option<String>,
@@ -22,7 +28,7 @@ pub(super) struct Diff {
     current_syntax: Vec<Span>,
 }
 
-impl Drop for Diff {
+impl Drop for Comparison {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
@@ -36,19 +42,43 @@ impl Workspace {
                 let changes = tauri::async_runtime::block_on(fs::git_diff_index(project.clone()))?;
                 Ok((project, changes))
             },
-            |this, (project, changes), _| {
+            |this, (project, changes), cx| {
+                let refresh_review = this.project == project
+                    && matches!(this.current_diff.as_ref(), Some(Diff::Review(review)) if review.is_working_tree());
                 this.changes.insert(project, changes);
+                if refresh_review {
+                    this.refresh_working_review(cx);
+                }
             },
             cx,
         );
     }
 
     fn open_change(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
-        self.open_source_diff(path, staged, None, cx);
+        if self.settings.general().unified_diff {
+            self.open_working_review(Some((path, staged)), cx);
+        } else {
+            let editable = !staged
+                && self.changes.get(&self.project).is_some_and(|changes| {
+                    changes.files.iter().any(|file| {
+                        file.relative == path && file.unstaged && file.status != "deleted"
+                    })
+                });
+            if editable {
+                let absolute = fs::path_to_js(&fs::expand_home(&self.project).join(&path));
+                self.open_file(absolute, cx);
+            } else {
+                self.open_source_diff(path, staged, None, cx);
+            }
+        }
     }
 
     pub(super) fn open_commit_diff(&mut self, sha: String, path: String, cx: &mut Context<Self>) {
-        self.open_source_diff(path, false, Some(sha), cx);
+        if let Some(files) = self.commit_review_files(&sha) {
+            self.open_commit_review(sha, files, Some(path), cx);
+        } else {
+            self.open_source_diff(path, false, Some(sha), cx);
+        }
     }
 
     fn open_source_diff(
@@ -62,7 +92,7 @@ impl Workspace {
         self.settings_open = false;
         self.nav.close_overlays();
         let cancelled = Arc::new(AtomicBool::new(false));
-        self.current_diff = Some(Diff {
+        self.current_diff = Some(Diff::Comparison(Box::new(Comparison {
             path: path.clone(),
             staged,
             revision: revision.clone(),
@@ -70,7 +100,7 @@ impl Workspace {
             cancelled: cancelled.clone(),
             original_syntax: Vec::new(),
             current_syntax: Vec::new(),
-        });
+        })));
         let project = self.project.clone();
         let load = cancelled.clone();
         self.request(
@@ -86,7 +116,7 @@ impl Workspace {
             },
             |this, (project, load, diff), cx| {
                 if project == this.project {
-                    if let Some(selection) = this.current_diff.as_mut() {
+                    if let Some(Diff::Comparison(selection)) = this.current_diff.as_mut() {
                         if Arc::ptr_eq(&selection.cancelled, &load) {
                             let work = (!diff.binary && !diff.too_large).then(|| {
                                 (
@@ -125,14 +155,12 @@ impl Workspace {
         cx.spawn(async move |view, cx| {
             let (original, current) = task.await;
             let _ = view.update(cx, |view, cx| {
-                if let Some(diff) = view
-                    .current_diff
-                    .as_mut()
-                    .filter(|diff| Arc::ptr_eq(&diff.cancelled, &flag))
-                {
-                    diff.original_syntax = original;
-                    diff.current_syntax = current;
-                    cx.notify();
+                if let Some(Diff::Comparison(diff)) = view.current_diff.as_mut() {
+                    if Arc::ptr_eq(&diff.cancelled, &flag) {
+                        diff.original_syntax = original;
+                        diff.current_syntax = current;
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -168,6 +196,17 @@ impl Workspace {
                             })
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_history(cx))),
                     )
+                    .when(!self.show_history(), |row| {
+                        row.child(
+                            control("review-working-changes")
+                                .p_1()
+                                .text_xs()
+                                .child("Review")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_working_review(None, cx);
+                                })),
+                        )
+                    })
                     .child(control("refresh-changes").p_1().child("Refresh").on_click(
                         cx.listener(|this, _, _, cx| this.load_changes(this.project.clone(), cx)),
                     )),
@@ -288,8 +327,10 @@ impl Workspace {
     }
 
     pub(super) fn diff_view(&self, cx: &mut Context<Self>) -> Div {
-        let Some(diff) = &self.current_diff else {
-            return div();
+        let diff = match &self.current_diff {
+            Some(Diff::Comparison(diff)) => diff,
+            Some(Diff::Review(review)) => return review.view(cx),
+            None => return div(),
         };
         let path = diff.path.clone();
         div()

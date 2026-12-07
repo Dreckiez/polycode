@@ -31,6 +31,7 @@ pub(super) struct General {
     pub(super) notes_enabled: bool,
     pub(super) live_agents: bool,
     pub(super) queue_follow_ups: bool,
+    pub(super) unified_diff: bool,
 }
 
 impl Default for General {
@@ -41,6 +42,7 @@ impl Default for General {
             notes_enabled: true,
             live_agents: true,
             queue_follow_ups: false,
+            unified_diff: false,
         }
     }
 }

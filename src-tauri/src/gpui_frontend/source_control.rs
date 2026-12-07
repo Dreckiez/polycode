@@ -562,6 +562,19 @@ impl Workspace {
             .is_some_and(|repo| repo.show_history)
     }
 
+    pub(super) fn commit_review_files(&self, sha: &str) -> Option<Vec<fs::GitChangedFile>> {
+        let (selected, _, files) = self
+            .source_control
+            .projects
+            .get(&self.project)?
+            .selected_commit
+            .as_ref()?;
+        if selected != sha {
+            return None;
+        }
+        files.clone()
+    }
+
     pub(super) fn toggle_history(&mut self, cx: &mut Context<Self>) {
         let project = self.project.clone();
         let repo = self
