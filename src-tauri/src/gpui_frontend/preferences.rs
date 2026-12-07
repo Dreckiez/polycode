@@ -21,6 +21,7 @@ pub(super) struct Preferences {
     pub(super) disabled_skills: Vec<String>,
     pub(super) default_models: BTreeMap<String, super::models::Choice>,
     pub(super) favorite_models: Vec<String>,
+    pub(super) recent_models: Vec<super::models::Recent>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]

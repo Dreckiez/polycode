@@ -1,5 +1,5 @@
 use super::theme::rgb;
-use gpui::{div, prelude::*, px, Context, Div, Entity};
+use gpui::{div, prelude::*, px, Context, Div, Entity, FocusHandle, MouseButton, Window};
 use serde_json::{json, Value};
 use std::{
     rc::Rc,
@@ -11,7 +11,7 @@ use super::{
     attachments::Prompt,
     control,
     input::Input,
-    models::{Choice, Key as ModelKey},
+    models::{Choice, Key as ModelKey, Recent, RECENT_LIMIT},
     navigation::provider_name,
     provider::{self, Provider},
     questions::QuestionForm,
@@ -61,6 +61,11 @@ pub(super) enum ComposerOptions {
     Access(String),
     Model(String, Entity<Input>),
     ModelSettings(String),
+    RecentModels {
+        owner: String,
+        focus: FocusHandle,
+        selected: usize,
+    },
 }
 
 impl ActiveTurn {
@@ -508,6 +513,10 @@ impl Workspace {
             append_user_message(&mut update, prompt);
             None
         };
+        let recent = Choice::session(session);
+        if !compacting {
+            self.remember_model(provider.id(), recent, cx);
+        }
         self.error = None;
         let (process, events) = provider::start(
             self.backend.clone(),
@@ -995,6 +1004,7 @@ impl Workspace {
         let access_id = session.id.clone();
         let plan_id = session.id.clone();
         let model_id = session.id.clone();
+        let recent_id = session.id.clone();
         let setting_id = session.id.clone();
         let model = session.model.clone();
         let model_key = ModelKey::session(session);
@@ -1045,7 +1055,14 @@ impl Workspace {
                                 Some(ComposerOptions::Model(model_id.clone(), input));
                             this.discover_models(key, false, cx);
                             cx.notify();
-                        })),
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, _, window, cx| {
+                                this.toggle_recent_models(&recent_id, window, cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
                 )
             })
             .when(!busy && !model.is_empty(), |row| {
@@ -1150,17 +1167,13 @@ impl Workspace {
                 let Some(key) = ModelKey::session(session) else {
                     return div();
                 };
+                let provider = key.provider;
                 self.model_picker(
                     &key,
                     input,
                     &session.model,
                     move |this, choice: Choice, cx| {
-                        this.update_session_options(&id, cx, |record| {
-                            if record.model != choice.id {
-                                record.model = choice.id;
-                                record.model_settings = json!(choice.settings);
-                            }
-                        });
+                        this.choose_composer_model(&id, provider, choice, cx);
                     },
                     cx,
                 )
@@ -1186,6 +1199,11 @@ impl Workspace {
                         "No settings were reported for this model."
                     })
                 }),
+            Some(ComposerOptions::RecentModels {
+                owner,
+                focus,
+                selected,
+            }) if owner == &id => self.recent_models_menu(session, focus, *selected, cx),
             _ => return div(),
         };
         div()
@@ -1203,6 +1221,218 @@ impl Workspace {
                         cx.notify();
                     })),
             )
+    }
+
+    pub(super) fn toggle_recent_models(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_open
+            || self.show_notes
+            || self.nav.search.is_some()
+            || self.current_diff.is_some()
+            || self.turns.contains_key(id)
+            || self.saving_sessions.contains(id)
+        {
+            return;
+        }
+        if matches!(&self.composer_options, Some(ComposerOptions::RecentModels { owner, .. }) if owner == id)
+        {
+            self.composer_options = None;
+            self.pane_input(id, cx)
+                .read(cx)
+                .focus_handle()
+                .focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let Some(session) = self.session_cache.get(id) else {
+            return;
+        };
+        let choices = self.recent_choices(session);
+        let selected = choices
+            .iter()
+            .position(|model| model.harness == session.harness && model.choice.id == session.model)
+            .unwrap_or_default();
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        self.composer_options = Some(ComposerOptions::RecentModels {
+            owner: id.to_owned(),
+            focus,
+            selected,
+        });
+        cx.notify();
+    }
+
+    fn recent_choices(&self, session: &SessionRecord) -> Vec<Recent> {
+        let can_switch = session.provider_session_id.is_none()
+            && session.blocks.as_array().is_some_and(Vec::is_empty);
+        let mut choices: Vec<_> = self
+            .settings
+            .recent_models()
+            .iter()
+            .filter(|model| {
+                model.harness == session.harness
+                    || (can_switch
+                        && self
+                            .settings
+                            .available()
+                            .any(|provider| provider.id() == model.harness))
+            })
+            .take(RECENT_LIMIT)
+            .cloned()
+            .collect();
+        if !choices
+            .iter()
+            .any(|model| model.harness == session.harness && model.choice.id == session.model)
+        {
+            choices.truncate(RECENT_LIMIT - 1);
+            choices.push(Recent {
+                harness: session.harness.clone(),
+                choice: Choice::session(session),
+            });
+        }
+        choices
+    }
+
+    fn recent_models_menu(
+        &self,
+        session: &SessionRecord,
+        focus: &FocusHandle,
+        selected: usize,
+        cx: &Context<Self>,
+    ) -> Div {
+        let choices = self.recent_choices(session);
+        let count = choices.len();
+        let pick = choices.get(selected).cloned();
+        let keyboard_id = session.id.clone();
+        div().child(
+            div()
+                .id("recent-models")
+                .key_context("RecentModels")
+                .track_focus(focus)
+                .flex()
+                .flex_col()
+                .p_1()
+                .text_xs()
+                .gap_1()
+                .on_action(cx.listener(
+                    move |this, _: &super::navigation::RecentModelPrevious, _, cx| {
+                        this.move_recent_model(count, true, cx);
+                    },
+                ))
+                .on_action(cx.listener(
+                    move |this, _: &super::navigation::RecentModelNext, _, cx| {
+                        this.move_recent_model(count, false, cx);
+                    },
+                ))
+                .on_action(cx.listener(
+                    move |this, _: &super::navigation::PickRecentModel, window, cx| {
+                        if let Some(pick) = pick.clone() {
+                            this.pick_recent_model(&keyboard_id, pick, window, cx);
+                        }
+                    },
+                ))
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_color(rgb(0xa1a1a1))
+                        .child("Recent models"),
+                )
+                .children(choices.into_iter().enumerate().map(|(index, model)| {
+                    let owner = session.id.clone();
+                    let display = if model.choice.id.is_empty() {
+                        "Default model"
+                    } else {
+                        super::acp::native_model(&model.choice.id)
+                    };
+                    let label = format!("{} · {display}", provider_name(&model.harness));
+                    let current =
+                        model.harness == session.harness && model.choice.id == session.model;
+                    control(format!("recent-model-{index}"))
+                        .p_1()
+                        .w_full()
+                        .when(index == selected, |option| option.bg(rgb(0x324159)))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(div().flex_1().truncate().child(label))
+                                .when(current, |row| row.child("Current")),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.pick_recent_model(&owner, model.clone(), window, cx);
+                        }))
+                })),
+        )
+    }
+
+    fn move_recent_model(&mut self, count: usize, backwards: bool, cx: &mut Context<Self>) {
+        if count == 0 {
+            return;
+        }
+        if let Some(ComposerOptions::RecentModels { selected, .. }) = self.composer_options.as_mut()
+        {
+            let offset = if backwards { count - 1 } else { 1 };
+            *selected = (*selected + offset) % count;
+            cx.notify();
+        }
+    }
+
+    fn pick_recent_model(
+        &mut self,
+        id: &str,
+        model: Recent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(provider) = Provider::parse(&model.harness) {
+            self.choose_composer_model(id, provider, model.choice, cx);
+            self.pane_input(id, cx)
+                .read(cx)
+                .focus_handle()
+                .focus(window, cx);
+        }
+    }
+
+    fn choose_composer_model(
+        &mut self,
+        id: &str,
+        provider: Provider,
+        mut choice: Choice,
+        cx: &mut Context<Self>,
+    ) {
+        if self.turns.contains_key(id) || self.saving_sessions.contains(id) {
+            return;
+        }
+        let Some(record) = self.session_cache.get(id) else {
+            return;
+        };
+        if record.harness != provider.id() {
+            if record.provider_session_id.is_some()
+                || record
+                    .blocks
+                    .as_array()
+                    .is_none_or(|blocks| !blocks.is_empty())
+                || !self
+                    .settings
+                    .available()
+                    .any(|available| available == provider)
+            {
+                return;
+            }
+            self.change_provider(id, provider, cx);
+        } else if record.model == choice.id {
+            choice = Choice::session(record);
+        }
+        self.update_session_options(id, cx, |record| {
+            record.model.clone_from(&choice.id);
+            record.model_settings = json!(choice.settings);
+        });
+        self.remember_model(provider.id(), choice, cx);
     }
 
     fn change_provider(&mut self, id: &str, provider: Provider, cx: &mut Context<Self>) {

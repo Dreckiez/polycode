@@ -17,12 +17,35 @@ use super::{
 };
 use crate::session_store::SessionRecord;
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub(super) struct Choice {
     pub(super) id: String,
     pub(super) settings: BTreeMap<String, String>,
 }
+
+impl Choice {
+    pub(super) fn session(record: &SessionRecord) -> Self {
+        Self {
+            id: record.model.clone(),
+            settings: record
+                .model_settings
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct Recent {
+    pub(super) harness: String,
+    pub(super) choice: Choice,
+}
+
+pub(super) const RECENT_LIMIT: usize = 6;
 
 #[derive(Clone)]
 pub(super) struct Model {

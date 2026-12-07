@@ -16,6 +16,7 @@ const KEYS: &[&str] = &[
     "polycode.providerAccountSelections.v1",
     "polycode.favoriteModels",
     "polycode.defaultModels",
+    "polycode.recentModels",
     "polycode.lastModel",
     "polycode.lastModelSettings",
     "polycode.disabledSkillPaths",
@@ -313,6 +314,34 @@ fn convert(items: &Items) -> Preferences {
                     settings: settings.clone(),
                 },
             );
+        }
+    }
+    if let Some(models) = json("polycode.recentModels").and_then(|value| value.as_array().cloned())
+    {
+        for model in models {
+            let (Some(harness), Some(id)) = (model["harness"].as_str(), model["model"].as_str())
+            else {
+                continue;
+            };
+            if id.is_empty()
+                || Provider::parse(harness).is_none()
+                || result
+                    .recent_models
+                    .iter()
+                    .any(|recent| recent.harness == harness && recent.choice.id == id)
+            {
+                continue;
+            }
+            result.recent_models.push(super::models::Recent {
+                harness: harness.to_owned(),
+                choice: Choice {
+                    id: id.to_owned(),
+                    settings: settings.clone(),
+                },
+            });
+            if result.recent_models.len() == super::models::RECENT_LIMIT {
+                break;
+            }
         }
     }
     for (key, field) in [

@@ -904,6 +904,13 @@ impl Render for Workspace {
                 cx.listener(|this, _: &FindFile, window, cx| this.open_file_picker(window, cx)),
             )
             .on_action(
+                cx.listener(|this, _: &navigation::RecentModels, window, cx| {
+                    if let Some(id) = this.requested_session.clone() {
+                        this.toggle_recent_models(&id, window, cx);
+                    }
+                }),
+            )
+            .on_action(
                 cx.listener(|this, _: &navigation::FindInEditor, window, cx| {
                     this.open_editor_find(false, window, cx);
                 }),
@@ -944,6 +951,11 @@ impl Render for Workspace {
                     return;
                 }
                 if this.attachment_preview.take().is_some() {
+                    cx.notify();
+                    return;
+                }
+                if this.composer_options.take().is_some() {
+                    this.composer.read(cx).focus_handle().focus(window, cx);
                     cx.notify();
                     return;
                 }

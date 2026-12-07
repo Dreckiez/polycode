@@ -352,6 +352,7 @@ impl Workspace {
             ("Toggle terminal", "Ctrl+J"),
             ("Search conversations", "Ctrl+K"),
             ("Open project file", "Ctrl+P"),
+            ("Recent models", "Ctrl+."),
             ("Save file or note", "Ctrl+S"),
             ("Split chat right", "Ctrl+D"),
             ("Split chat down", "Ctrl+Shift+D"),

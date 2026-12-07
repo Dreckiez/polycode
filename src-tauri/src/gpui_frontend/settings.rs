@@ -98,6 +98,9 @@ impl Settings {
     pub(super) fn favorite_models(&self) -> &[String] {
         &self.preferences.favorite_models
     }
+    pub(super) fn recent_models(&self) -> &[super::models::Recent] {
+        &self.preferences.recent_models
+    }
     pub(super) fn preferred_provider(&self) -> Provider {
         self.preferences
             .preferred_provider
@@ -185,6 +188,24 @@ impl Workspace {
             |_, (), _| {},
             cx,
         );
+    }
+
+    pub(super) fn remember_model(&mut self, harness: &str, choice: Choice, cx: &mut Context<Self>) {
+        if choice.id.is_empty() {
+            return;
+        }
+        let recent = super::models::Recent {
+            harness: harness.to_owned(),
+            choice,
+        };
+        let models = &mut self.settings.preferences.recent_models;
+        if models.first() == Some(&recent) {
+            return;
+        }
+        models.retain(|model| model.harness != harness || model.choice.id != recent.choice.id);
+        models.insert(0, recent);
+        models.truncate(super::models::RECENT_LIMIT);
+        self.save_preferences(cx);
     }
 
     pub(super) fn toggle_changes_view(&mut self, cx: &mut Context<Self>) {
