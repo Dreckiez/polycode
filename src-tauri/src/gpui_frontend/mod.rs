@@ -276,6 +276,7 @@ impl Workspace {
         this.load_accounts(cx);
         this.watch_reminders(cx);
         this.watch_artifact_deletions(cx);
+        this.load_installed_update(cx);
         cx.on_app_quit(|this, cx| {
             let save = this.flush_workspace(cx);
             async move {
@@ -926,6 +927,10 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &Back, window, cx| {
+                if this.release_update.close_notes() {
+                    cx.notify();
+                    return;
+                }
                 if this.file_tab_menu.take().is_some() {
                     cx.notify();
                     return;
@@ -1099,6 +1104,7 @@ impl Render for Workspace {
                         .child(div().flex_1().min_h_0().child(image)),
                 )
             })
+            .children(self.release_notes_dialog(cx))
     }
 }
 

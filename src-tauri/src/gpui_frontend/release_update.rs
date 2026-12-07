@@ -1,15 +1,31 @@
-use std::sync::atomic::Ordering;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 
-use gpui::{div, prelude::*, Context, Div, PromptLevel, Window};
+use gpui::{div, prelude::*, px, Context, Div, PromptLevel, Window};
+use tauri::AppHandle;
 use tauri_plugin_updater::{Error, Update, UpdaterExt};
 
-use super::{control, sound::Cue, theme::rgb, Workspace};
+use super::{control, preferences, rich_text, sound::Cue, theme::rgb, Workspace};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const CHANGELOG: &str = include_str!("../../../CHANGELOG.md");
+const NOTICE_FILE: &str = "gpui-installed-update.json";
 
 #[derive(Default)]
 pub(super) struct State {
     status: Status,
     candidate: Option<Update>,
     announced: Option<String>,
+    installed: bool,
+    notes_open: bool,
+}
+
+impl State {
+    pub(super) fn close_notes(&mut self) -> bool {
+        std::mem::take(&mut self.notes_open)
+    }
 }
 
 #[derive(Default)]
@@ -35,6 +51,21 @@ impl Status {
 }
 
 impl Workspace {
+    pub(super) fn load_installed_update(&mut self, cx: &mut Context<Self>) {
+        self.request(
+            |app| {
+                let marker = preferences::load_file::<Option<String>>(&app, NOTICE_FILE)?.flatten();
+                if marker.as_deref() == Some(VERSION) {
+                    installed_marker(&app, None)?;
+                    return Ok(true);
+                }
+                Ok(false)
+            },
+            |this, installed, _| this.release_update.installed = installed,
+            cx,
+        );
+    }
+
     pub(super) fn check_release_update(&mut self, cx: &mut Context<Self>) {
         if self.release_update.status.busy() {
             return;
@@ -116,13 +147,64 @@ impl Workspace {
                     )
                 })
             })
+            .child(
+                control("current-release-notes")
+                    .p_1()
+                    .child("What’s new")
+                    .on_click(cx.listener(|this, _, _, cx| this.show_release_notes(cx))),
+            )
     }
 
     pub(super) fn release_update_notice(&self, cx: &Context<Self>) -> Option<Div> {
+        if self.release_update.installed {
+            return Some(
+                div()
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .bg(rgb(0x252525))
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(format!("Updated to PolyCode {VERSION}")),
+                    )
+                    .child(
+                        control("installed-release-notes")
+                            .p_1()
+                            .child("What’s new")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.release_update.installed = false;
+                                this.show_release_notes(cx);
+                            })),
+                    )
+                    .child(
+                        control("dismiss-installed-update")
+                            .p_1()
+                            .child("Dismiss")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.release_update.installed = false;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
         let version = &self.release_update.candidate.as_ref()?.version;
-        if self.settings_open || !matches!(self.release_update.status, Status::Available) {
+        if self.settings_open {
             return None;
         }
+        let (message, installable) = match &self.release_update.status {
+            Status::Available => (format!("PolyCode {version} is available"), true),
+            Status::Downloading(Some(progress)) => (
+                format!("Downloading PolyCode {version}… {progress}%"),
+                false,
+            ),
+            Status::Downloading(None) => (format!("Downloading PolyCode {version}…"), false),
+            Status::Installing => ("Launching the update installer…".into(), false),
+            _ => return None,
+        };
         Some(
             div()
                 .px_3()
@@ -132,18 +214,89 @@ impl Workspace {
                 .gap_2()
                 .bg(rgb(0x252525))
                 .text_xs()
+                .child(div().flex_1().child(message))
+                .when(installable, |bar| {
+                    bar.child(
+                        control("release-update-install")
+                            .p_1()
+                            .child("Install update")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_release_update(window, cx)
+                            })),
+                    )
+                }),
+        )
+    }
+
+    fn show_release_notes(&mut self, cx: &mut Context<Self>) {
+        self.release_update.notes_open = true;
+        cx.notify();
+    }
+
+    pub(super) fn release_notes_dialog(&self, cx: &Context<Self>) -> Option<Div> {
+        if !self.release_update.notes_open {
+            return None;
+        }
+        let title = format!("What’s new in PolyCode {VERSION}");
+        let body = release_notes(CHANGELOG, VERSION)
+            .unwrap_or("No release notes are available for this version.");
+        Some(
+            div()
+                .id("release-notes-overlay")
+                .absolute()
+                .inset_0()
+                .size_full()
+                .occlude()
+                .bg(gpui::rgba(0x0b0b0bd0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_5()
                 .child(
                     div()
-                        .flex_1()
-                        .child(format!("PolyCode {version} is available")),
-                )
-                .child(
-                    control("release-update-install")
-                        .p_1()
-                        .child("Install update")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.confirm_release_update(window, cx)
-                        })),
+                        .w(px(760.))
+                        .max_w(gpui::relative(1.))
+                        .h(gpui::relative(0.87))
+                        .flex()
+                        .flex_col()
+                        .bg(rgb(0x202020))
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(0x444444))
+                        .child(
+                            div()
+                                .px_4()
+                                .py_2()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .border_b_1()
+                                .border_color(rgb(0x303030))
+                                .child(div().flex_1().text_lg().child(title))
+                                .child(
+                                    control("close-release-notes")
+                                        .p_1()
+                                        .child("Close")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.release_update.close_notes();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("release-notes-body")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p_4()
+                                .child(rich_text::markdown(
+                                    &self.rich_text,
+                                    "release-notes",
+                                    body,
+                                    &self.backend,
+                                )),
+                        ),
                 ),
         )
     }
@@ -198,6 +351,7 @@ impl Workspace {
             return;
         }
         self.release_update.status = Status::Downloading(None);
+        let app = self.backend.clone();
         let (report, progress) = async_channel::bounded(1);
         let task = tauri::async_runtime::spawn(async move {
             let mut received = 0usize;
@@ -283,10 +437,17 @@ impl Workspace {
             if !matches!(ready, Ok(true)) {
                 return;
             }
-            let result = tauri::async_runtime::spawn_blocking(move || update.install(bytes))
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result.map_err(|error| error.to_string()));
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                installed_marker(&app, Some(update.version.clone()))?;
+                if let Err(error) = update.install(bytes) {
+                    let _ = installed_marker(&app, None);
+                    return Err(error.to_string());
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
             let _ = view.update(cx, |view, cx| match result {
                 Ok(()) => {
                     view.release_update.candidate = None;
@@ -321,5 +482,47 @@ impl Workspace {
         self.error = Some(error.clone());
         self.release_update.status = Status::Failed(error);
         cx.notify();
+    }
+}
+
+fn installed_marker(app: &AppHandle, version: Option<String>) -> Result<(), String> {
+    preferences::save_file(app, NOTICE_FILE, &version, Arc::new(AtomicU64::new(0)), 0)
+}
+
+fn release_notes<'a>(changelog: &'a str, version: &str) -> Option<&'a str> {
+    let heading = format!("## [{version}]");
+    let mut offset = 0;
+    let mut start = None;
+    for line in changelog.split_inclusive('\n') {
+        let text = line.trim_end_matches(['\r', '\n']);
+        if text.starts_with("## ") {
+            if let Some(start) = start {
+                return Some(changelog[start..offset].trim());
+            }
+            if text
+                .strip_prefix(&heading)
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(" - "))
+            {
+                start = Some(offset + line.len());
+            }
+        }
+        offset += line.len();
+    }
+    start.map(|start| changelog[start..].trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::release_notes;
+
+    #[test]
+    fn selects_the_release_section_and_keeps_its_subheadings() {
+        let changelog = "## [Unreleased]\r\n\r\n## [0.1.44] - 2026-09-12\r\n\r\n### Added\r\n\r\n- Feature\r\n\r\n## [0.1.43]\r\n- Earlier";
+        assert_eq!(
+            release_notes(changelog, "0.1.44"),
+            Some("### Added\r\n\r\n- Feature")
+        );
+        assert_eq!(release_notes(changelog, "0.1.43"), Some("- Earlier"));
+        assert_eq!(release_notes(changelog, "0.1.4"), None);
     }
 }
