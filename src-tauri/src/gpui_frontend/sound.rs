@@ -8,6 +8,7 @@ use super::Workspace;
 
 pub(super) enum Cue {
     Finished,
+    Update,
     Toggle,
     Copy,
 }
@@ -18,6 +19,7 @@ impl Workspace {
             return;
         }
         static FINISHED: OnceLock<Vec<u8>> = OnceLock::new();
+        static UPDATE: OnceLock<Vec<u8>> = OnceLock::new();
         static TOGGLE: OnceLock<Vec<u8>> = OnceLock::new();
         static COPY: OnceLock<Vec<u8>> = OnceLock::new();
         let samples = match cue {
@@ -26,6 +28,13 @@ impl Workspace {
                     (523.25, 0., 0.18),
                     (659.25, 0.05, 0.2),
                     (783.99, 0.10, 0.23),
+                ])
+            }),
+            Cue::Update => UPDATE.get_or_init(|| {
+                wave(&[
+                    (440., 0., 0.17),
+                    (659.25, 0.072, 0.17),
+                    (987.77, 0.14, 0.27),
                 ])
             }),
             Cue::Toggle => TOGGLE.get_or_init(|| wave(&[(370., 0., 0.032), (560., 0.021, 0.04)])),

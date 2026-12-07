@@ -52,6 +52,14 @@ struct Draft {
     saving: bool,
 }
 
+impl Notebook {
+    pub(super) fn has_unsaved_work(&self, cx: &gpui::App) -> bool {
+        self.drafts
+            .values()
+            .any(|draft| draft.saving || draft.version(cx) != draft.saved)
+    }
+}
+
 impl Draft {
     fn version(&self, cx: &gpui::App) -> [u64; 3] {
         [

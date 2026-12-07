@@ -291,7 +291,7 @@ struct SnapshotSession {
 
 #[derive(Default)]
 pub(super) struct ProjectSurfaces {
-    files: Files,
+    pub(super) files: Files,
     terminal: Dock,
     sidebar: Sidebar,
 }

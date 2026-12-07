@@ -332,6 +332,7 @@ impl Workspace {
                 setting("PolyCode", "GPUI desktop frontend")
                     .child(div().text_sm().child(env!("CARGO_PKG_VERSION"))),
             )
+            .child(self.release_update_controls(cx))
     }
 
     pub(super) fn ensure_shortcut_filter(&mut self, cx: &mut Context<Self>) {

@@ -259,6 +259,12 @@ impl Files {
             .any(|tab| contains(path, &tab.path) && tab.dirty(cx))
     }
 
+    pub(super) fn has_unsaved_work(&self, cx: &gpui::App) -> bool {
+        self.tabs.iter().any(|tab| {
+            tab.dirty(cx) || matches!(tab.content, FileContent::Text { saving: true, .. })
+        })
+    }
+
     pub(super) fn has_save_in_tree(&self, path: &str) -> bool {
         self.tabs.iter().any(|tab| {
             contains(path, &tab.path)

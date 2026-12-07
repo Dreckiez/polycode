@@ -28,6 +28,7 @@ mod provider;
 mod questions;
 mod queue;
 mod recovery;
+mod release_update;
 mod reminder_view;
 mod rich_text;
 mod session_review;
@@ -160,6 +161,7 @@ struct Workspace {
     terminal: dock::Dock,
     terminal_panes: HashMap<String, Entity<terminal::Terminal>>,
     updates: Vec<String>,
+    release_update: release_update::State,
     error: Option<String>,
 }
 
@@ -220,6 +222,7 @@ impl Workspace {
             terminal: dock::Dock::default(),
             terminal_panes: HashMap::new(),
             updates: Vec::new(),
+            release_update: release_update::State::default(),
             error: None,
         };
         let fallback = this.project.clone();
@@ -1021,6 +1024,7 @@ impl Render for Workspace {
                     })
                     .children(self.reminder_notices(cx))
                     .children(self.recovery_notices(cx))
+                    .children(self.release_update_notice(cx))
                     .child({
                         let center = div()
                             .flex_1()

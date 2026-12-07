@@ -170,6 +170,7 @@ impl Workspace {
                         this.save_preferences(cx);
                     }
                 }
+                this.check_release_update(cx);
             },
             cx,
         );
