@@ -18,8 +18,11 @@ use tauri_plugin_opener::OpenerExt;
 
 use super::{control, Workspace};
 
+#[path = "transcript_selection.rs"]
+mod selection;
+
 #[derive(Clone, Default)]
-pub(super) struct Cache(Rc<RefCell<Memo>>);
+pub(super) struct Cache(Rc<RefCell<Memo>>, selection::Store);
 
 #[derive(Default)]
 struct Memo {
@@ -30,6 +33,11 @@ struct Memo {
 impl Cache {
     pub(super) fn clear(&self) {
         *self.0.borrow_mut() = Memo::default();
+        self.clear_selection();
+    }
+
+    pub(super) fn clear_selection(&self) -> bool {
+        self.1.clear()
     }
 
     fn markdown(&self, key: &str, text: &str, artifact: bool) -> Rc<Vec<Block>> {
@@ -277,46 +285,63 @@ fn line(
     id: String,
     app: &AppHandle,
     files: Option<(&str, &WeakEntity<Workspace>)>,
+    selectable: Option<(&selection::Source, selection::Part)>,
 ) -> gpui::AnyElement {
+    let highlights = selectable.map_or_else(
+        || text.runs.clone(),
+        |(source, part)| source.highlights(part, &text.text, &text.runs),
+    );
     let styled = StyledText::new(text.text.clone())
-        .with_highlights(text.runs.clone())
+        .with_highlights(highlights)
         .with_font_family_overrides(
             text.monospace
                 .iter()
                 .cloned()
                 .map(|range| (range, "Consolas".into())),
         );
-    if text.links.is_empty() {
-        return styled.into_any_element();
-    }
-    let (ranges, urls): (Vec<_>, Vec<_>) = text.links.iter().cloned().unzip();
-    let app = app.clone();
-    let files = files.map(|(cwd, workspace)| (cwd.to_owned(), workspace.clone()));
-    InteractiveText::new(id, styled)
-        .on_click(ranges, move |index, _, cx| {
-            if let Some(url) = urls.get(index) {
-                if web_link(url) {
-                    let _ = app.opener().open_url(url, None::<&str>);
-                } else if let Some((cwd, workspace)) = &files {
-                    if let Some((path, location)) = file_link(url) {
-                        if (cwd.is_empty() || cwd == "~")
-                            && !std::path::Path::new(&path).is_absolute()
-                        {
-                            return;
-                        }
-                        if let Some(path) = resolve_path(&path, cwd) {
-                            let _ = workspace
-                                .update(cx, |view, cx| view.open_file_at(path, location, cx));
+    let layout = styled.layout().clone();
+    let element = if text.links.is_empty() {
+        styled.into_any_element()
+    } else {
+        let (ranges, urls): (Vec<_>, Vec<_>) = text.links.iter().cloned().unzip();
+        let app = app.clone();
+        let files = files.map(|(cwd, workspace)| (cwd.to_owned(), workspace.clone()));
+        let selection = selectable.map(|(source, _)| source.clone());
+        InteractiveText::new(id, styled)
+            .on_click(ranges, move |index, _, cx| {
+                if selection.as_ref().is_some_and(selection::Source::has_range) {
+                    return;
+                }
+                if let Some(url) = urls.get(index) {
+                    if web_link(url) {
+                        let _ = app.opener().open_url(url, None::<&str>);
+                    } else if let Some((cwd, workspace)) = &files {
+                        if let Some((path, location)) = file_link(url) {
+                            if (cwd.is_empty() || cwd == "~")
+                                && !std::path::Path::new(&path).is_absolute()
+                            {
+                                return;
+                            }
+                            if let Some(path) = resolve_path(&path, cwd) {
+                                let _ = workspace
+                                    .update(cx, |view, cx| view.open_file_at(path, location, cx));
+                            }
                         }
                     }
                 }
-            }
-        })
-        .into_any_element()
+            })
+            .into_any_element()
+    };
+    if let Some((source, part)) = selectable {
+        return source
+            .text_element(part, layout, element)
+            .into_any_element();
+    }
+    element
 }
 
 pub(super) fn markdown(cache: &Cache, key: &str, text: &str, app: &AppHandle) -> Div {
-    markdown_view(cache, key, text, app, None)
+    markdown_view(cache.markdown(key, text, false), key, app, None, None)
 }
 
 pub(super) fn artifact_markdown(
@@ -328,22 +353,21 @@ pub(super) fn artifact_markdown(
     workspace: &WeakEntity<Workspace>,
 ) -> Div {
     markdown_view(
-        cache,
+        cache.markdown(key, text, true),
         key,
-        text,
         app,
         Some((cwd.unwrap_or_default(), workspace)),
+        None,
     )
 }
 
 fn markdown_view(
-    cache: &Cache,
+    document: Rc<Vec<Block>>,
     key: &str,
-    text: &str,
     app: &AppHandle,
     files: Option<(&str, &WeakEntity<Workspace>)>,
+    selectable: Option<&selection::Source>,
 ) -> Div {
-    let document = cache.markdown(key, text, files.is_some());
     div()
         .flex()
         .flex_col()
@@ -370,7 +394,13 @@ fn markdown_view(
                             .font_weight(FontWeight::BOLD)
                             .text_color(super::theme::syntax("heading", 0xf9a8c9))
                     })
-                    .child(line(text, id, app, files)),
+                    .child(line(
+                        text,
+                        id,
+                        app,
+                        files,
+                        selectable.map(|source| (source, selection::Part::block(index))),
+                    )),
                 Block::Rule => div().h(px(1.)).bg(rgb(0x343434)).my_1(),
                 Block::Image { alt, source } => {
                     if source.starts_with("/note-assets/") {
@@ -394,6 +424,23 @@ fn markdown_view(
                 }
                 Block::Code { language, text } => {
                     let contents = text.clone();
+                    let body = text.trim_end_matches('\n');
+                    let styled = StyledText::new(body.to_owned());
+                    let code = if let Some(source) = selectable {
+                        let part = selection::Part::block(index);
+                        let layout = styled.layout().clone();
+                        source
+                            .text_element(
+                                part,
+                                layout,
+                                styled
+                                    .with_highlights(source.highlights(part, body, &[]))
+                                    .into_any_element(),
+                            )
+                            .into_any_element()
+                    } else {
+                        styled.into_any_element()
+                    };
                     div()
                         .min_w_0()
                         .rounded_md()
@@ -430,7 +477,7 @@ fn markdown_view(
                                 .whitespace_nowrap()
                                 .font_family("Consolas")
                                 .text_size(super::theme::font_px(13.))
-                                .child(text.trim_end_matches('\n').to_owned()),
+                                .child(code),
                         )
                 }
                 Block::Table(rows) => div()
@@ -453,7 +500,22 @@ fn markdown_view(
                                     .py_1()
                                     .border_r_1()
                                     .border_color(rgb(0x363636))
-                                    .child(line(cell, format!("{id}-{row}-{column}"), app, files))
+                                    .child(line(
+                                        cell,
+                                        format!("{id}-{row}-{column}"),
+                                        app,
+                                        files,
+                                        selectable.map(|source| {
+                                            (
+                                                source,
+                                                selection::Part {
+                                                    block: index,
+                                                    row,
+                                                    column,
+                                                },
+                                            )
+                                        }),
+                                    ))
                             }))
                     })),
             }
@@ -467,6 +529,8 @@ pub(super) fn stored_message(
     cwd: &str,
     app: &AppHandle,
     workspace: &WeakEntity<Workspace>,
+    session: &str,
+    notes_enabled: bool,
 ) -> Div {
     if block["internal"].as_bool() == Some(true) {
         return div().h_0();
@@ -642,7 +706,41 @@ pub(super) fn stored_message(
         "status" => "Assistant",
         _ => "Session",
     };
-    let row = message(cache, key, label, text, app);
+    let row = if text.is_empty() {
+        row(label)
+    } else if matches!(role, "user" | "assistant" | "reasoning" | "plan") {
+        let document = if role == "user" {
+            Rc::new(vec![Block::Text {
+                text: Line {
+                    text: text.to_owned(),
+                    ..Line::default()
+                },
+                heading: 0,
+                quote: false,
+                indent: 0,
+            }])
+        } else {
+            cache.markdown(key, text, false)
+        };
+        let owner = block["id"].as_str().unwrap_or(key);
+        let source = selection::Source::new(
+            cache.1.clone(),
+            document.clone(),
+            owner,
+            session,
+            notes_enabled,
+            workspace.clone(),
+        );
+        row(label).child(source.wrap(markdown_view(
+            document,
+            key,
+            app,
+            Some((cwd, workspace)),
+            Some(&source),
+        )))
+    } else {
+        message(cache, key, label, text, app)
+    };
     row.when_some(note_id, |row, id| {
         let id = id.to_owned();
         let workspace = workspace.clone();

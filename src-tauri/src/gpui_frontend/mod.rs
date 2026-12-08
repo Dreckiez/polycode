@@ -362,6 +362,7 @@ impl Workspace {
             return;
         }
         self.source_control.close_branch_menu();
+        self.rich_text.clear_selection();
         self.editor_comment = None;
         self.project_appearance.close();
         self.mentions.close();
@@ -444,6 +445,7 @@ impl Workspace {
     }
 
     fn open_session_in_project(&mut self, id: String, keep_editor: bool, cx: &mut Context<Self>) {
+        self.rich_text.clear_selection();
         let title = self
             .sessions
             .iter()
@@ -781,7 +783,14 @@ impl Workspace {
                                 row.max_w(gpui::relative(0.86))
                             })
                             .child(rich_text::stored_message(
-                                &cache, &key, block, &cwd, &app, &workspace,
+                                &cache,
+                                &key,
+                                block,
+                                &cwd,
+                                &app,
+                                &workspace,
+                                &session.id,
+                                notes_enabled,
                             ))
                             .children(artifact_reader::cards(&key, block, &workspace))
                             .when(index < committed && block["role"] == "assistant", |row| {
@@ -1009,6 +1018,11 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &Back, window, cx| {
+                if this.rich_text.clear_selection() {
+                    this.composer.read(cx).focus_handle().focus(window, cx);
+                    cx.notify();
+                    return;
+                }
                 if this.project_appearance.close() || this.nav.close_project_menu() {
                     cx.notify();
                     return;
