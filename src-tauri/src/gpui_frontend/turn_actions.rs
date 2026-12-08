@@ -51,6 +51,73 @@ pub(super) fn last_answer(blocks: &Value, index: usize) -> bool {
     })
 }
 
+pub(super) fn completion_caption(blocks: &Value, reply: usize) -> Option<String> {
+    let block = blocks
+        .as_array()?
+        .get(..reply)?
+        .iter()
+        .rev()
+        .find(|block| block["role"] == "user" || block["role"] == "handoff")?;
+    if block["role"] != "user" || block["internal"] == true {
+        return None;
+    }
+    let model = &block["turnModel"];
+    let mut parts = Vec::new();
+    if let Some(harness) = model["harness"].as_str() {
+        parts.push(provider_name(harness).to_owned());
+    }
+    if let Some(name) = model["name"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+    {
+        parts.push(name.to_owned());
+    }
+    if let Some(elapsed) = block["durationMs"].as_i64().filter(|elapsed| *elapsed >= 0) {
+        parts.push(format!("Worked for {}", elapsed_label(elapsed)));
+        if let Some(clock) = block["startedAt"]
+            .as_i64()
+            .and_then(|start| local_clock(start.saturating_add(elapsed)))
+        {
+            parts.push(clock);
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+pub(super) fn elapsed_label(milliseconds: i64) -> String {
+    let seconds = milliseconds.saturating_add(500).div_euclid(1000).max(1);
+    let minutes = seconds / 60;
+    match (minutes, seconds % 60) {
+        (0, seconds) => format!("{seconds}s"),
+        (minutes, 0) => format!("{minutes}m"),
+        (minutes, seconds) => format!("{minutes}m {seconds}s"),
+    }
+}
+
+fn local_clock(timestamp: i64) -> Option<String> {
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+    };
+    let ticks = u64::try_from(timestamp)
+        .ok()?
+        .checked_add(11_644_473_600_000)?
+        .checked_mul(10_000)?;
+    let file = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // These APIs fill the initialized structures, using the system time zone for a null zone pointer.
+    if unsafe { FileTimeToSystemTime(&file, &mut utc) } == 0
+        || unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) } == 0
+    {
+        return None;
+    }
+    Some(format!("{:02}:{:02}", local.wHour, local.wMinute))
+}
+
 pub(super) fn buttons(
     key: &str,
     source: &str,

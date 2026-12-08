@@ -36,6 +36,7 @@ pub(super) struct ActiveTurn {
     approved_plan: Option<String>,
     journal: super::recovery::Recovery,
     checkpoint_at: Instant,
+    started: Instant,
     rewrite: Option<Rewrite>,
     handoff_prompt: Option<Prompt>,
     delivering_handoff: bool,
@@ -269,6 +270,9 @@ impl LiveItem {
             return message.clone();
         }
         let mut value = json!({"id":self.id,"role":self.role,"text":self.text});
+        if self.item == "turn-error" {
+            value["notice"] = json!("error");
+        }
         if self.role == "tool" {
             let mut tool = self.tool.clone().unwrap_or_else(
                 || json!({"title":"Shell","kind":"execute","status":"in_progress"}),
@@ -674,6 +678,7 @@ impl Workspace {
                 approved_plan: prompt.approved_plan.clone(),
                 journal,
                 checkpoint_at: Instant::now(),
+                started: Instant::now(),
                 rewrite,
                 handoff_prompt: pending.map(|_| prompt.clone()),
                 delivering_handoff,
@@ -822,6 +827,17 @@ impl Workspace {
         }
         if let Some(blocks) = turn.session.blocks.as_array_mut() {
             blocks.extend(turn.output.iter().map(|item| item.block(true)));
+            let elapsed = turn.started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+            let now = session_store::now_millis();
+            for prompt in blocks
+                .iter_mut()
+                .skip(turn.journal.appended_from())
+                .filter(|block| block["role"] == "user" && block["internal"] != true)
+            {
+                if let Some(start) = prompt["startedAt"].as_i64() {
+                    prompt["durationMs"] = json!(now.saturating_sub(start).clamp(0, elapsed));
+                }
+            }
             if turn.compacting && !turn.interrupted {
                 blocks.push(json!({"id":uuid::Uuid::new_v4().to_string(),"role":"status","text":"Context compacted"}));
             }
@@ -946,12 +962,11 @@ impl Workspace {
             let provider_turn_id = (turn.session.harness == "codex")
                 .then(|| turn.provider_turn_id.clone())
                 .flatten();
-            let item = turn.item(id.to_owned(), "user");
             let mut message = user_message(&turn.session, &pending.prompt);
             if let Some(turn) = provider_turn_id {
                 message["providerTurnId"] = json!(turn);
             }
-            item.user_message = Some(message);
+            turn.item(id.to_owned(), "user").user_message = Some(message);
         }
         self.queue_layout_save(cx);
     }
@@ -1028,6 +1043,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Div {
         let session_id = session.id.clone();
+        let elapsed = turn.started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+        let caption = if turn.needs_input() {
+            "Waiting for input".into()
+        } else {
+            format!(
+                "Working for {}",
+                super::turn_actions::elapsed_label(elapsed)
+            )
+        };
         div()
             .flex()
             .flex_col()
@@ -1065,15 +1089,28 @@ impl Workspace {
             .when_some(turn.questions.first(), |view, form| {
                 view.child(form.render(&session.id, cx))
             })
-            .child(control("stop-turn").child("Stop").on_click(cx.listener(
-                move |this, _, _, cx| {
-                    if let Some(turn) = this.turns.get_mut(&session_id) {
-                        turn.interrupted = true;
-                        turn.process.stop();
-                        cx.notify();
-                    }
-                },
-            )))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(rgb(0xa8a8a8))
+                            .child(caption),
+                    )
+                    .child(control("stop-turn").child("Stop").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if let Some(turn) = this.turns.get_mut(&session_id) {
+                                turn.interrupted = true;
+                                turn.process.stop();
+                                cx.notify();
+                            }
+                        },
+                    ))),
+            )
     }
 
     fn composer_input(&self, session: &SessionRecord, busy: bool, cx: &mut Context<Self>) -> Div {
@@ -1754,6 +1791,7 @@ fn append_user_message(session: &mut SessionUpsert, prompt: &Prompt) {
 
 fn user_message(session: &SessionUpsert, prompt: &Prompt) -> Value {
     let mut block = json!({"id":uuid::Uuid::new_v4().to_string(),"role":"user","text":prompt.text});
+    block["startedAt"] = json!(session_store::now_millis());
     let name = super::acp::native_model(&session.model);
     block["turnModel"] = json!({
         "harness":session.harness,

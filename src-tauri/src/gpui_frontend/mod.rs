@@ -797,13 +797,27 @@ impl Workspace {
                                 let turn_id = block["id"]
                                     .as_str()
                                     .filter(|_| turn_actions::last_answer(&session.blocks, index));
+                                let caption = turn_id.and_then(|_| {
+                                    turn_actions::completion_caption(&session.blocks, index)
+                                });
                                 row.child(
                                     div()
                                         .w_full()
                                         .max_w(px(800.))
                                         .mx_auto()
                                         .flex()
+                                        .flex_wrap()
+                                        .items_center()
                                         .justify_end()
+                                        .when_some(caption, |controls, caption| {
+                                            controls.child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_xs()
+                                                    .text_color(rgb(0xa8a8a8))
+                                                    .child(caption),
+                                            )
+                                        })
                                         .child(
                                             control(format!("copy-reply-{key}"))
                                                 .p_1()

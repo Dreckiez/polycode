@@ -71,13 +71,17 @@ impl Recovery {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .skip(self.replace_from.unwrap_or(self.base_len))
+                .skip(self.appended_from())
                 .cloned()
                 .chain(live)
                 .collect(),
         );
         journal.finished = finished;
         journal
+    }
+
+    pub(super) fn appended_from(&self) -> usize {
+        self.replace_from.unwrap_or(self.base_len)
     }
 
     pub(super) fn rewind_from(&mut self, start: usize) {
