@@ -28,6 +28,7 @@ pub(super) struct Cache(Rc<RefCell<Memo>>, selection::Store);
 struct Memo {
     items: HashMap<String, (String, Rc<Vec<Block>>)>,
     order: VecDeque<String>,
+    expanded_activity: VecDeque<String>,
 }
 
 impl Cache {
@@ -38,6 +39,26 @@ impl Cache {
 
     pub(super) fn clear_selection(&self) -> bool {
         self.1.clear()
+    }
+
+    fn activity_is_open(&self, id: &str) -> bool {
+        self.0
+            .borrow()
+            .expanded_activity
+            .iter()
+            .any(|key| key == id)
+    }
+
+    fn toggle_activity(&self, id: &str) {
+        let mut cache = self.0.borrow_mut();
+        if let Some(index) = cache.expanded_activity.iter().position(|key| key == id) {
+            cache.expanded_activity.remove(index);
+        } else {
+            cache.expanded_activity.push_back(id.to_owned());
+            if cache.expanded_activity.len() > 64 {
+                cache.expanded_activity.pop_front();
+            }
+        }
     }
 
     fn markdown(&self, key: &str, text: &str, artifact: bool) -> Rc<Vec<Block>> {
@@ -614,85 +635,9 @@ pub(super) fn stored_message(
     let attachments = block["attachments"].as_array();
     let note = &block["noteCard"];
     let note_id = note["id"].as_str();
+    let activity_id = format!("{session}-{}", block["id"].as_str().unwrap_or(key));
     if role == "tool" {
-        let tool = &block["tool"];
-        let title = tool["title"]
-            .as_str()
-            .or_else(|| (!text.is_empty()).then_some(text))
-            .unwrap_or("Tool");
-        let status = tool["status"].as_str().unwrap_or_default();
-        let preview = &tool["preview"];
-        let path = preview["path"]
-            .as_str()
-            .and_then(|path| resolve_path(path, cwd));
-        let detail = tool["detail"].as_str().unwrap_or(text);
-        let workspace = workspace.clone();
-        return row("Tool").child(
-            div()
-                .p_2()
-                .bg(rgb(0x202020))
-                .rounded_md()
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .items_center()
-                        .child(div().flex_1().min_w_0().truncate().child(title.to_owned()))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(0xa5a5a5))
-                                .child(status.to_owned()),
-                        )
-                        .when_some(path, |view, path| {
-                            view.child(
-                                control(format!("tool-open-{key}"))
-                                    .py_1()
-                                    .child("Open file")
-                                    .on_click(move |_, _, cx| {
-                                        let _ = workspace.update(cx, |view, cx| {
-                                            view.open_file(path.clone(), cx)
-                                        });
-                                    }),
-                            )
-                        }),
-                )
-                .when_some(preview["lines"].as_array(), |view, lines| {
-                    view.child(
-                        div()
-                            .font_family("Consolas")
-                            .text_size(super::theme::font_px(12.))
-                            .children(lines.iter().take(12).filter_map(|line| {
-                                let text = line["text"].as_str()?;
-                                let color = match line["kind"].as_str() {
-                                    Some("add") => 0x9cd3a0,
-                                    Some("del") => 0xe39e9a,
-                                    _ => 0xb6b6b6,
-                                };
-                                Some(
-                                    div()
-                                        .truncate()
-                                        .text_color(rgb(color))
-                                        .child(text.to_owned()),
-                                )
-                            })),
-                    )
-                })
-                .when(!detail.is_empty() && !preview["lines"].is_array(), |view| {
-                    view.child(
-                        div()
-                            .font_family("Consolas")
-                            .text_size(super::theme::font_px(12.))
-                            .text_color(rgb(0xb6b6b6))
-                            .children(
-                                detail
-                                    .lines()
-                                    .take(8)
-                                    .map(|line| div().truncate().child(line.to_owned())),
-                            ),
-                    )
-                }),
-        );
+        return tool_activity(cache, &activity_id, block, cwd, workspace);
     }
     if text.is_empty() && attachments.is_none_or(Vec::is_empty) && note_id.is_none() {
         return div().h_0();
@@ -706,6 +651,14 @@ pub(super) fn stored_message(
         "status" => "Assistant",
         _ => "Session",
     };
+    if role == "reasoning" && !cache.activity_is_open(&activity_id) {
+        return row("Reasoning").child(activity_control(
+            cache,
+            &activity_id,
+            "Show reasoning",
+            workspace,
+        ));
+    }
     let row = if text.is_empty() {
         row(label)
     } else if matches!(role, "user" | "assistant" | "reasoning" | "plan") {
@@ -731,13 +684,22 @@ pub(super) fn stored_message(
             notes_enabled,
             workspace.clone(),
         );
-        row(label).child(source.wrap(markdown_view(
-            document,
-            key,
-            app,
-            Some((cwd, workspace)),
-            Some(&source),
-        )))
+        row(label)
+            .when(role == "reasoning", |row| {
+                row.child(activity_control(
+                    cache,
+                    &activity_id,
+                    "Hide reasoning",
+                    workspace,
+                ))
+            })
+            .child(source.wrap(markdown_view(
+                document,
+                key,
+                app,
+                Some((cwd, workspace)),
+                Some(&source),
+            )))
     } else {
         message(cache, key, label, text, app)
     };
@@ -796,6 +758,144 @@ pub(super) fn stored_message(
             ),
         )
     })
+}
+
+fn activity_control(
+    cache: &Cache,
+    id: &str,
+    label: &'static str,
+    view: &WeakEntity<Workspace>,
+) -> gpui::Stateful<Div> {
+    let cache = cache.clone();
+    let key = id.to_owned();
+    let view = view.clone();
+    control(format!("activity-{id}"))
+        .p_1()
+        .text_xs()
+        .child(label)
+        .on_click(move |_, _, cx| {
+            cache.toggle_activity(&key);
+            let _ = view.update(cx, |_, cx| cx.notify());
+        })
+}
+
+fn tool_activity(
+    cache: &Cache,
+    id: &str,
+    block: &Value,
+    cwd: &str,
+    view: &WeakEntity<Workspace>,
+) -> Div {
+    let tool = &block["tool"];
+    let preview = &tool["preview"];
+    let title = tool["title"]
+        .as_str()
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| {
+            block["text"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+        })
+        .unwrap_or("Tool call");
+    let status = match tool["status"].as_str() {
+        Some("running" | "in_progress") => "Running",
+        Some("completed" | "success" | "accepted") => "Completed",
+        Some("error" | "failed" | "rejected") => "Failed",
+        Some("cancelled" | "canceled") => "Cancelled",
+        Some("pending" | "requested") => "Pending",
+        _ => "",
+    };
+    let open = cache.activity_is_open(id);
+    let path = preview["path"]
+        .as_str()
+        .or_else(|| tool["paths"].as_array()?.first()?.as_str());
+    let detail = tool["detail"]
+        .as_str()
+        .or_else(|| block["text"].as_str())
+        .filter(|detail| *detail != title && !detail.trim().is_empty());
+    let output = preview["output"]
+        .as_str()
+        .filter(|output| Some(*output) != detail && !output.trim().is_empty());
+    let lines = preview["lines"]
+        .as_array()
+        .filter(|lines| !lines.is_empty());
+    let has_details = detail.is_some() || output.is_some() || lines.is_some();
+    row("Tool").child(
+        div()
+            .p_2()
+            .bg(rgb(0x202020))
+            .rounded_md()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(div().flex_1().min_w_0().truncate().child(title.to_owned()))
+                    .when(!status.is_empty(), |bar| {
+                        bar.child(div().text_xs().text_color(rgb(0xa5a5a5)).child(status))
+                    })
+                    .when_some(
+                        path.and_then(|path| resolve_path(path, cwd)),
+                        |bar, path| {
+                            let view = view.clone();
+                            bar.child(
+                                control(format!("tool-open-{id}"))
+                                    .p_1()
+                                    .text_xs()
+                                    .child("Open file")
+                                    .on_click(move |_, _, cx| {
+                                        let _ = view.update(cx, |view, cx| {
+                                            view.open_file(path.clone(), cx)
+                                        });
+                                    }),
+                            )
+                        },
+                    )
+                    .when(has_details, |bar| {
+                        bar.child(activity_control(
+                            cache,
+                            id,
+                            if open { "Hide details" } else { "Show details" },
+                            view,
+                        ))
+                    }),
+            )
+            .when(open && has_details, |card| {
+                card.child(
+                    div()
+                        .id(format!("tool-details-{id}"))
+                        .max_h(px(220.))
+                        .overflow_scroll()
+                        .p_2()
+                        .font_family("Consolas")
+                        .text_size(super::theme::font_px(12.))
+                        .text_color(rgb(0xb6b6b6))
+                        .children(
+                            detail
+                                .into_iter()
+                                .chain(output)
+                                .map(|text| div().whitespace_nowrap().child(text.to_owned())),
+                        )
+                        .when_some(lines, |contents, lines| {
+                            contents.children(lines.iter().filter_map(|line| {
+                                let text = line["text"].as_str()?;
+                                let (marker, color) = match line["kind"].as_str() {
+                                    Some("add") => ("+", 0x9cd3a0),
+                                    Some("del") => ("-", 0xe39e9a),
+                                    _ => (" ", 0xb6b6b6),
+                                };
+                                Some(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .text_color(rgb(color))
+                                        .child(format!("{marker} {text}")),
+                                )
+                            }))
+                        }),
+                )
+            }),
+    )
 }
 
 fn resolve_path(path: &str, cwd: &str) -> Option<String> {
