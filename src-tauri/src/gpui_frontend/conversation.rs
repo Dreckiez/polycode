@@ -356,6 +356,11 @@ impl Workspace {
         let Some(composer) = self.drafts.get(id).cloned() else {
             return;
         };
+        let restarting = self
+            .session_cache
+            .get(id)
+            .and_then(|session| self.pending_switch(session))
+            .is_some_and(|pending| pending.restart);
         let text = composer.read(cx).text().trim().to_owned();
         let (text, command) = super::planning::split_command(&text);
         let planning = command || self.draft_plans.contains(id);
@@ -404,7 +409,7 @@ impl Workspace {
             || self
                 .queues
                 .get(id)
-                .is_some_and(|queue| !queue.messages.is_empty())
+                .is_some_and(|queue| !restarting && !queue.messages.is_empty())
         {
             self.queue_message(id, prompt, cx);
             self.dispatch_queue(id, cx);
@@ -478,10 +483,15 @@ impl Workspace {
                 cx.notify();
                 return false;
             }
-            (target.harness != session.harness).then(|| super::handoff::Pending {
+            let restart = target.harness == session.harness
+                && self
+                    .pending_switch(session)
+                    .is_some_and(|pending| pending.restart);
+            (target.harness != session.harness || restart).then(|| super::handoff::Pending {
                 origin: super::handoff::Origin::session(session),
                 harness: target.harness.clone(),
                 choice: target.choice.clone(),
+                restart,
             })
         } else {
             self.pending_switch(session).cloned()
@@ -532,12 +542,19 @@ impl Workspace {
                 cx.notify();
                 return false;
             }
-            let account = self
-                .settings
-                .account(&session.cwd, provider.id())
-                .filter(|account| account != "default");
+            let account = if pending.restart {
+                session.provider_account_id.clone()
+            } else {
+                self.settings
+                    .account(&session.cwd, provider.id())
+                    .filter(|account| account != "default")
+            };
             pending.apply(&mut update, account);
-            outbound.handoff = Some(super::handoff::Brief::new(session, provider.id()));
+            outbound.handoff = Some(if pending.restart {
+                super::handoff::Brief::restarting(session)
+            } else {
+                super::handoff::Brief::new(session, provider.id())
+            });
         } else {
             if let Some(target) = &prompt.build_target {
                 update.model.clone_from(&target.choice.id);
@@ -978,6 +995,10 @@ impl Workspace {
         if !busy {
             composer =
                 composer.when_some(self.handoff_card(session, cx), |row, card| row.child(card));
+            composer = composer
+                .when_some(self.resume_with_context_card(session, cx), |row, card| {
+                    row.child(card)
+                });
             composer = composer.when_some(self.turn_action_view(session, cx), |row, picker| {
                 row.child(picker)
             });
@@ -1118,7 +1139,10 @@ impl Workspace {
                     let queued = self
                         .queues
                         .get(&session.id)
-                        .is_some_and(|queue| !queue.messages.is_empty());
+                        .is_some_and(|queue| !queue.messages.is_empty())
+                        && !self
+                            .pending_switch(session)
+                            .is_some_and(|pending| pending.restart);
                     row.child(
                         control("send-message")
                             .child(if steering {
@@ -1580,7 +1604,11 @@ impl Workspace {
         let Some(record) = self.session_cache.get(id) else {
             return;
         };
-        if record.harness != provider.id() {
+        let restart = record.harness == provider.id()
+            && self
+                .pending_switch(record)
+                .is_some_and(|pending| pending.restart);
+        if record.harness != provider.id() || restart {
             if !self
                 .settings
                 .available()
@@ -1605,6 +1633,7 @@ impl Workspace {
                         origin: super::handoff::Origin::session(record),
                         harness: provider.id().into(),
                         choice: choice.clone(),
+                        restart,
                     },
                 );
                 self.composer_options = None;

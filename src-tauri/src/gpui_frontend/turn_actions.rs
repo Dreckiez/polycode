@@ -57,6 +57,19 @@ pub(super) fn buttons(
     block: &str,
     workspace: &WeakEntity<Workspace>,
 ) -> impl Iterator<Item = Stateful<Div>> {
+    let retry_source = source.to_owned();
+    let retry_block = block.to_owned();
+    let retry_view = workspace.clone();
+    let retry = control(format!("regenerate-{key}"))
+        .p_1()
+        .text_xs()
+        .aria_label("Regenerate response")
+        .child("Regenerate")
+        .on_click(move |_, _, cx| {
+            let _ = retry_view.update(cx, |this, cx| {
+                this.regenerate_turn(&retry_source, &retry_block, cx);
+            });
+        });
     [Action::Handoff, Action::Review]
         .into_iter()
         .map(|action| {
@@ -84,6 +97,7 @@ pub(super) fn buttons(
                     });
                 })
         })
+        .chain(std::iter::once(retry))
         .collect::<Vec<_>>()
         .into_iter()
 }
@@ -174,6 +188,55 @@ impl<'a> Turn<'a> {
 }
 
 impl Workspace {
+    fn regenerate_turn(&mut self, session: &str, block: &str, cx: &mut Context<Self>) {
+        if self.turns.contains_key(session) || self.saving_sessions.contains(session) {
+            return;
+        }
+        let Some(turn) = self
+            .session_cache
+            .get(session)
+            .and_then(|record| Turn::get(record, block))
+        else {
+            return;
+        };
+        let request = &turn.exchange[0];
+        let attachments = if request["attachments"].is_null() {
+            Vec::new()
+        } else if let Ok(attachments) = serde_json::from_value(request["attachments"].clone()) {
+            attachments
+        } else {
+            self.error = Some("The original attachments could not be restored".into());
+            cx.notify();
+            return;
+        };
+        let prompt = Prompt {
+            text: request["text"].as_str().unwrap_or_default().to_owned(),
+            attachments,
+            note: None,
+            planning: false,
+            approved_plan: None,
+            build_target: None,
+            second_opinion: None,
+            rewrite: None,
+            handoff: None,
+            mention_index: self.mention_index(session),
+            referenced_notes: Vec::new(),
+        };
+        if prompt.is_empty() {
+            return;
+        }
+        if self
+            .queues
+            .get(session)
+            .is_some_and(|queue| !queue.messages.is_empty())
+        {
+            self.queue_message(session, prompt, cx);
+            self.dispatch_queue(session, cx);
+        } else {
+            self.begin_message(session, &prompt, cx);
+        }
+    }
+
     pub(super) fn turn_action_view(
         &self,
         session: &SessionRecord,

@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
 
-use gpui::{div, prelude::*, Context, Div};
+use gpui::{div, prelude::*, Context, Div, Window};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{
+    attachments::Attachment,
     control,
     models::{Choice, Key},
     navigation::provider_name,
@@ -42,6 +43,8 @@ pub(super) struct Pending {
     pub(super) origin: Origin,
     pub(super) harness: String,
     pub(super) choice: Choice,
+    #[serde(default)]
+    pub(super) restart: bool,
 }
 
 impl Pending {
@@ -80,6 +83,12 @@ impl Brief {
         }
     }
 
+    pub(super) fn restarting(session: &SessionRecord) -> Self {
+        let blocks = session.blocks.as_array().map_or(&[][..], Vec::as_slice);
+        let cutoff = failed_request(session).map_or(blocks.len(), |(index, _)| index);
+        Self::through_turn(&blocks[..cutoff], &session.harness, &session.harness)
+    }
+
     pub(super) fn divider(&self) -> Value {
         json!({
             "id": uuid::Uuid::new_v4().to_string(),
@@ -113,6 +122,9 @@ impl Brief {
     }
 
     pub(super) fn wrap(&self, message: &str) -> String {
+        if self.from == self.to {
+            return format!("Continue this existing conversation. Use the recap as context for the user’s request.\n\n{message}\n\n<handoff>\n{}\n</handoff>", self.text);
+        }
         let from = provider_name(&self.from);
         format!(
             "Continue this existing conversation from {from}. Use the recap as context for the user’s new request.\n\n{message}\n\n<handoff>\n{}\n</handoff>",
@@ -139,7 +151,7 @@ impl Workspace {
     pub(super) fn pending_switch(&self, session: &SessionRecord) -> Option<&Pending> {
         self.provider_switches.get(&session.id).filter(|pending| {
             pending.origin.matches(session)
-                && pending.harness != session.harness
+                && (pending.harness != session.harness || pending.restart)
                 && Provider::parse(&pending.harness).is_some()
         })
     }
@@ -155,7 +167,10 @@ impl Workspace {
     }
 
     pub(super) fn composer_model_key(&self, session: &SessionRecord) -> Option<Key> {
-        let Some(pending) = self.pending_switch(session) else {
+        let Some(pending) = self
+            .pending_switch(session)
+            .filter(|pending| !pending.restart)
+        else {
             return Key::session(session);
         };
         let provider = Provider::parse(&pending.harness)?;
@@ -170,6 +185,11 @@ impl Workspace {
         let from = provider_name(&session.harness);
         let to = provider_name(&pending.harness);
         let id = session.id.clone();
+        let explanation = if pending.restart {
+            format!("The next message will start a fresh {to} thread with a recap of this conversation.")
+        } else {
+            format!("Continue with {to}. The next message will include a recap from {from}.")
+        };
         Some(
             div()
                 .flex()
@@ -179,13 +199,11 @@ impl Workspace {
                 .bg(rgb(0x252525))
                 .rounded_md()
                 .text_xs()
-                .child(div().flex_1().min_w_0().child(format!(
-                    "Continue with {to}. The next message will include a recap from {from}.",
-                )))
+                .child(div().flex_1().min_w_0().child(explanation))
                 .child(
                     control("cancel-provider-switch")
                         .p_1()
-                        .child("Cancel switch")
+                        .child("Cancel")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.provider_switches.remove(&id);
                             this.composer_options = None;
@@ -195,6 +213,138 @@ impl Workspace {
                 ),
         )
     }
+
+    pub(super) fn resume_with_context_card(
+        &self,
+        session: &SessionRecord,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        if self.pending_switch(session).is_some() || self.recoveries.contains_key(&session.id) {
+            return None;
+        }
+        failed_request(session)?;
+        let id = session.id.clone();
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .p_2()
+                .rounded_md()
+                .bg(rgb(0x252525))
+                .text_xs()
+                .child(
+                    div()
+                        .flex_1()
+                        .child("The saved provider thread is unavailable."),
+                )
+                .child(
+                    control("continue-with-context")
+                        .p_1()
+                        .child("Continue with context")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.restart_provider_thread(&id, window, cx)
+                        })),
+                ),
+        )
+    }
+
+    fn restart_provider_thread(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.turns.contains_key(id)
+            || self.saving_sessions.contains(id)
+            || self.recoveries.contains_key(id)
+        {
+            return;
+        }
+        let Some(session) = self.session_cache.get(id) else {
+            return;
+        };
+        let Some((_, request)) = failed_request(session) else {
+            return;
+        };
+        let pending = Pending {
+            origin: Origin::session(session),
+            harness: session.harness.clone(),
+            choice: Choice::session(session),
+            restart: true,
+        };
+        let original = request["text"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let files = serde_json::from_value::<Vec<Attachment>>(request["attachments"].clone())
+            .unwrap_or_default();
+        self.provider_switches.insert(id.to_owned(), pending);
+        if let Some(queue) = self.queues.get_mut(id) {
+            queue.paused = true;
+        }
+        let input = self.pane_input(id, cx);
+        if !original.is_empty() && !input.read(cx).text().contains(&original) {
+            input.update(cx, |field, cx| {
+                let end = field.text().len();
+                let text = if end == 0 {
+                    original
+                } else {
+                    format!("\n\n{original}")
+                };
+                field.replace(end..end, &text, cx);
+            });
+        }
+        let draft_files = self.draft_attachments.entry(id.to_owned()).or_default();
+        for file in files {
+            if !draft_files
+                .iter()
+                .any(|existing| existing.path == file.path)
+            {
+                draft_files.push(file);
+            }
+        }
+        input.read(cx).focus_handle().focus(window, cx);
+        self.error = None;
+        self.queue_layout_save(cx);
+        cx.notify();
+    }
+}
+
+fn failed_request(session: &SessionRecord) -> Option<(usize, &Value)> {
+    session.provider_session_id.as_ref()?;
+    let blocks = session.blocks.as_array()?;
+    let failure = blocks.last()?;
+    if !matches!(failure["role"].as_str(), Some("system" | "status")) {
+        return None;
+    }
+    let text = failure["text"].as_str()?.to_ascii_lowercase();
+    if ![
+        "provider session was removed",
+        "session not found",
+        "thread not found",
+        "conversation not found",
+        "no conversation found",
+        "no thread found",
+        "invalid session",
+        "unknown session",
+        "unknown thread",
+        "session does not exist",
+        "thread does not exist",
+    ]
+    .iter()
+    .any(|label| text.contains(*label))
+    {
+        return None;
+    }
+    let index = blocks[..blocks.len() - 1]
+        .iter()
+        .rposition(|block| block["role"] == "user")?;
+    let request = &blocks[index];
+    if request["internal"] == true
+        || blocks[index + 1..blocks.len() - 1]
+            .iter()
+            .any(|block| block["role"] == "assistant" || block["role"] == "tool")
+    {
+        return None;
+    }
+    Some((index, request))
 }
 
 fn summarize(session: &SessionRecord) -> String {

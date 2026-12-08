@@ -511,7 +511,14 @@ pub(super) fn stored_message(
                 .map(super::navigation::provider_name)
                 .unwrap_or("Assistant")
         };
-        return row("Handoff").child(
+        let restarting = block["handoff"]["from"].is_string()
+            && block["handoff"]["from"] == block["handoff"]["to"];
+        return row(if restarting {
+            "Continued with context"
+        } else {
+            "Handoff"
+        })
+        .child(
             div()
                 .flex()
                 .flex_col()
@@ -519,7 +526,11 @@ pub(super) fn stored_message(
                 .p_2()
                 .bg(rgb(0x202020))
                 .rounded_md()
-                .child(format!("{} → {}", name("from"), name("to")))
+                .child(if restarting {
+                    name("to").to_owned()
+                } else {
+                    format!("{} → {}", name("from"), name("to"))
+                })
                 .when(!text.is_empty(), |view| {
                     view.child(div().text_sm().child(text.to_owned()))
                 }),

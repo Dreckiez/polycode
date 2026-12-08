@@ -21,7 +21,7 @@ pub(super) struct Attachment {
     kind: String,
     mime_type: String,
     size: u64,
-    path: String,
+    pub(super) path: String,
 }
 
 #[derive(Clone)]
