@@ -229,6 +229,14 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn forget_project_appearance(&mut self, key: &str, cx: &mut Context<Self>) {
+        if let Some(projects) = self.settings.preferences.project_appearance.as_mut() {
+            if projects.remove(key).is_some() {
+                self.save_preferences(cx);
+            }
+        }
+    }
+
     pub(super) fn remember_model(&mut self, harness: &str, choice: Choice, cx: &mut Context<Self>) {
         if choice.id.is_empty() {
             return;

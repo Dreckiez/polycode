@@ -459,6 +459,11 @@ impl Workspace {
         let Some(session) = self.session_cache.get(id) else {
             return false;
         };
+        if self.project_is_removing(&session.cwd) {
+            self.error = Some("PolyCode is removing this project.".into());
+            cx.notify();
+            return false;
+        }
         let worktree = session
             .worktree_cwd
             .as_ref()

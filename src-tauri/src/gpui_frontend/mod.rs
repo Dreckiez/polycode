@@ -356,6 +356,9 @@ impl Workspace {
     }
 
     fn open_project(&mut self, project: String, selected: Option<String>, cx: &mut Context<Self>) {
+        if self.project_is_removing(&project) {
+            return;
+        }
         self.source_control.close_branch_menu();
         self.project_appearance.close();
         self.mentions.close();

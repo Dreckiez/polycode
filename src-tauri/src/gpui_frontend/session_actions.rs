@@ -197,21 +197,25 @@ impl Workspace {
                     this.queue_layout_save(cx);
                     return;
                 }
-                this.sessions.retain(|session| session.id != id);
-                this.nav.prune_session_folder(&id);
-                this.drafts.remove(&id);
-                this.draft_attachments.remove(&id);
-                this.draft_notes.remove(&id);
-                this.draft_plans.remove(&id);
-                this.turn_edits.remove(&id);
-                this.provider_switches.remove(&id);
-                this.attachment_tasks.remove(&id);
-                this.queues.remove(&id);
-                this.recoveries.remove(&id);
-                this.finished_turns.remove(&id);
-                this.close_pane(&id, cx);
+                this.remove_session_state(&id, cx);
             },
             cx,
         );
+    }
+
+    pub(super) fn remove_session_state(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.sessions.retain(|session| session.id != id);
+        self.nav.prune_session_folder(id);
+        self.drafts.remove(id);
+        self.draft_attachments.remove(id);
+        self.draft_notes.remove(id);
+        self.draft_plans.remove(id);
+        self.turn_edits.remove(id);
+        self.provider_switches.remove(id);
+        self.attachment_tasks.remove(id);
+        self.queues.remove(id);
+        self.recoveries.remove(id);
+        self.finished_turns.remove(id);
+        self.close_pane(id, cx);
     }
 }

@@ -25,6 +25,8 @@ use super::{
 };
 use crate::session_store::{self, SessionRecord, SessionSummary};
 
+#[path = "project_actions.rs"]
+mod project_actions;
 #[path = "session_actions.rs"]
 mod session_actions;
 #[path = "session_folders.rs"]
@@ -328,6 +330,8 @@ pub(super) struct Navigation {
     sidebar_width: Pixels,
     pub(super) sidebar_resize: Option<(Pixels, Pixels)>,
     project_menu: bool,
+    project_query: Option<Entity<Input>>,
+    removing_projects: HashSet<String>,
     session_menu: Option<String>,
     rename: Option<session_actions::Rename>,
     session_folders: BTreeMap<String, Vec<session_folders::Folder>>,
@@ -353,6 +357,8 @@ impl Navigation {
             sidebar_width: px(SIDEBAR_WIDTH),
             sidebar_resize: None,
             project_menu: false,
+            project_query: None,
+            removing_projects: HashSet::new(),
             session_menu: None,
             rename: None,
             session_folders: BTreeMap::new(),
@@ -686,12 +692,13 @@ impl Navigation {
         self.search = None;
         self.rename = None;
         self.session_menu = None;
-        self.project_menu = false;
+        self.close_project_menu();
         self.session_menu = None;
         self.session_filters_open = false;
     }
 
     pub(super) fn close_project_menu(&mut self) -> bool {
+        self.project_query = None;
         std::mem::take(&mut self.project_menu)
     }
 
@@ -1435,12 +1442,8 @@ impl Workspace {
                                 .child(project_name(&self.project)),
                         )
                         .child("⌄")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.nav.project_menu = !this.nav.project_menu;
-                            if !this.nav.project_menu {
-                                this.project_appearance.close();
-                            }
-                            cx.notify();
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_project_menu(window, cx);
                         })),
                 ),
             )
@@ -1583,20 +1586,32 @@ impl Workspace {
     }
 
     fn project_menu(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let projects = self.visible_projects(cx);
         div()
             .id("projects")
             .mx_2()
             .max_h(px(160.))
             .overflow_y_scroll()
             .pb_1()
+            .children(self.nav.project_query.as_ref().map(|query| {
+                div()
+                    .px_2()
+                    .rounded_md()
+                    .bg(rgb(0x242424))
+                    .child(query.clone())
+            }))
+            .when(projects.is_empty(), |menu| {
+                menu.child(div().p_2().text_xs().child("No matching projects"))
+            })
             .children(
-                self.nav
-                    .projects
-                    .iter()
+                projects
+                    .into_iter()
                     .cloned()
                     .enumerate()
                     .map(|(index, path)| {
                         let open = path.clone();
+                        let remove = path.clone();
+                        let busy = self.project_is_removing(&path);
                         div()
                             .flex()
                             .items_center()
@@ -1614,7 +1629,7 @@ impl Workspace {
                                         this.open_project(open.clone(), None, cx)
                                     })),
                             )
-                            .when(path != "~", |row| {
+                            .when(path != "~" && !busy, |row| {
                                 row.child(
                                     control(("project-appearance", index))
                                         .p_1()
@@ -1625,7 +1640,21 @@ impl Workspace {
                                             cx.notify();
                                         })),
                                 )
+                                .child(
+                                    control(("delete-project", index))
+                                        .p_1()
+                                        .text_color(rgb(0xc89090))
+                                        .child("×")
+                                        .aria_label(format!(
+                                            "Delete {} from PolyCode",
+                                            project_name(&remove)
+                                        ))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.confirm_project_delete(&remove, window, cx)
+                                        })),
+                                )
                             })
+                            .when(busy, |row| row.child(div().text_xs().child("Removing…")))
                     }),
             )
             .child(

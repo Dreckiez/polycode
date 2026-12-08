@@ -40,6 +40,10 @@ pub(super) struct Editor {
 }
 
 impl Editor {
+    pub(super) fn is_updating(&self, key: &str) -> bool {
+        self.busy.contains(key)
+    }
+
     pub(super) fn toggle(&mut self, path: &str) {
         self.project = (self.project.as_deref() != Some(path)).then(|| path.to_owned());
     }
@@ -291,7 +295,7 @@ impl Workspace {
         source: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if !self.project_appearance.busy.insert(key.clone()) {
+        if self.project_is_removing(&key) || !self.project_appearance.busy.insert(key.clone()) {
             return;
         }
         let app = self.backend.clone();
