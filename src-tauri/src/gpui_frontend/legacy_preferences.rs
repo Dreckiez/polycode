@@ -40,6 +40,9 @@ const KEYS: &[&str] = &[
     "polycode.chatBackgroundOpacity",
     "polycode.chatBackgroundScope",
     "polycode:tab-group:logos",
+    "polycode:tab-group:labels",
+    "polycode:tab-group:colors",
+    "polycode:tab-group:custom-colors",
     "polycode:project-chat-backgrounds",
 ];
 
@@ -257,11 +260,19 @@ fn convert(items: &Items) -> Preferences {
     if let Some(opacity) = percent("polycode.chatBackgroundOpacity") {
         appearance.background_opacity = opacity.clamp(5., 100.) as u8;
     }
-    result.project_appearance = Some(super::project_appearance::import_legacy(
+    let mut projects = super::project_appearance::import_legacy(
         json("polycode:tab-group:logos").as_ref(),
         json("polycode:project-chat-backgrounds").as_ref(),
         appearance,
-    ));
+    );
+    super::project_appearance::import_labels_and_colors(
+        &mut projects,
+        json("polycode:tab-group:labels").as_ref(),
+        json("polycode:tab-group:colors").as_ref(),
+        json("polycode:tab-group:custom-colors").as_ref(),
+    );
+    result.project_appearance = Some(projects);
+    result.project_identity_imported = true;
     if let Some(profiles) = json("polycode.providerAccounts.v1") {
         for (provider, accounts) in profiles.as_object().into_iter().flatten() {
             if !Provider::parse(provider).is_some_and(Provider::has_profiles) {

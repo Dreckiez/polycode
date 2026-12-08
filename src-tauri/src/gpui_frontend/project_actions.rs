@@ -3,7 +3,7 @@ use std::{cmp::Reverse, collections::HashSet};
 use gpui::{prelude::*, Context, PromptLevel, Window};
 use tauri::{AppHandle, Manager};
 
-use super::{project_name, Input, Workspace};
+use super::{Input, Workspace};
 use crate::{
     chat_background,
     gpui_frontend::{app_search::text_rank, input::Submit, preferences::project_key},
@@ -53,7 +53,7 @@ impl Workspace {
             .projects
             .iter()
             .filter_map(|path| {
-                let score = text_rank(&project_name(path), &query)
+                let score = text_rank(&self.project_display_name(path), &query)
                     .map(|score| score + 80)
                     .or_else(|| text_rank(path, &query))?;
                 Some((score, path))
@@ -76,7 +76,7 @@ impl Workspace {
         if path == "~" || self.project_is_removing(path) {
             return;
         }
-        let name = project_name(path);
+        let name = self.project_display_name(path);
         let confirm = window.prompt(
             PromptLevel::Warning,
             &format!("Delete {name} from PolyCode?"),

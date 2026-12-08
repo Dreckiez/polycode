@@ -11,7 +11,7 @@ use gpui::{
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
-use super::{control, input::Input, navigation::project_name, rich_text, Workspace};
+use super::{control, input::Input, rich_text, Workspace};
 use crate::{
     fs,
     notes::{self, Note, NoteUpsert},
@@ -663,7 +663,14 @@ impl Workspace {
                                                                     .text_xs()
                                                                     .text_color(rgb(0xa1a1a1))
                                                                     .truncate()
-                                                                    .child(project_name(path)),
+                                                                    .text_color(rgb(
+                                                                        self.project_accent(path)
+                                                                    ))
+                                                                    .child(
+                                                                        self.project_display_name(
+                                                                            path,
+                                                                        ),
+                                                                    ),
                                                             )
                                                         },
                                                     )

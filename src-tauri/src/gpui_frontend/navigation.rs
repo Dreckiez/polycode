@@ -1289,7 +1289,11 @@ impl Workspace {
                                     .flex_shrink_0()
                                     .mx_0p5()
                                     .rounded_md()
-                                    .when(active, |item| item.bg(rgb(0x282828)))
+                                    .when(active, |item| {
+                                        item.bg(rgb(0x282828))
+                                            .border_b_1()
+                                            .border_color(rgb(self.project_accent(&tab.project)))
+                                    })
                                     .drag_over::<TabDrag>(|style, _, _, _| style.bg(rgb(0x324159)))
                                     .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
                                         this.reorder_workspace_tab(&drag.id, &target, cx);
@@ -1445,7 +1449,8 @@ impl Workspace {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .child(project_name(&self.project)),
+                                .text_color(rgb(self.project_accent(&self.project)))
+                                .child(self.project_display_name(&self.project)),
                         )
                         .child("⌄")
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1630,7 +1635,12 @@ impl Workspace {
                                     .items_center()
                                     .gap_1()
                                     .children(self.project_logo(&path, 15.))
-                                    .child(div().truncate().child(project_name(&path)))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_color(rgb(self.project_accent(&path)))
+                                            .child(self.project_display_name(&path)),
+                                    )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_project(open.clone(), None, cx)
                                     })),
@@ -1642,8 +1652,7 @@ impl Workspace {
                                         .aria_label("Project appearance")
                                         .child("⋯")
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.project_appearance.toggle(&path);
-                                            cx.notify();
+                                            this.toggle_project_appearance(&path, cx);
                                         })),
                                 )
                                 .child(
@@ -1653,7 +1662,7 @@ impl Workspace {
                                         .child("×")
                                         .aria_label(format!(
                                             "Delete {} from PolyCode",
-                                            project_name(&remove)
+                                            self.project_display_name(&remove)
                                         ))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.confirm_project_delete(&remove, window, cx)

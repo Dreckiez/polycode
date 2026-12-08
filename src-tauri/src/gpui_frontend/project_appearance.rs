@@ -4,13 +4,14 @@ use std::{
 };
 
 use gpui::{
-    div, img, prelude::*, px, Context, Div, ImageSource, Img, ObjectFit, PathPromptOptions,
+    div, img, prelude::*, px, Context, Div, Entity, ImageSource, Img, ObjectFit, PathPromptOptions,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
     control,
+    input::{Input, Submit},
     navigation::project_name,
     preferences::project_key,
     theme::{self, rgb},
@@ -23,7 +24,21 @@ use crate::{chat_background, fs, project_logo};
 pub(super) struct Appearance {
     logo: Option<String>,
     background: Option<Background>,
+    label: Option<String>,
+    color: Option<u32>,
 }
+
+const COLOR_PALETTE: [(u32, &str); 9] = [
+    (0x8b949c, "Gray"),
+    (0x459bf7, "Blue"),
+    (0xea603e, "Red"),
+    (0xf4c025, "Yellow"),
+    (0x39c66d, "Green"),
+    (0xe25a9e, "Pink"),
+    (0xb069d3, "Purple"),
+    (0x37beb2, "Teal"),
+    (0xef8539, "Orange"),
+];
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +52,8 @@ struct Background {
 pub(super) struct Editor {
     project: Option<String>,
     busy: HashSet<String>,
+    label: Option<Entity<Input>>,
+    color: Option<Entity<Input>>,
 }
 
 impl Editor {
@@ -44,13 +61,57 @@ impl Editor {
         self.busy.contains(key)
     }
 
-    pub(super) fn toggle(&mut self, path: &str) {
-        self.project = (self.project.as_deref() != Some(path)).then(|| path.to_owned());
-    }
-
     pub(super) fn close(&mut self) -> bool {
+        self.label = None;
+        self.color = None;
         self.project.take().is_some()
     }
+}
+
+pub(super) fn import_labels_and_colors(
+    projects: &mut BTreeMap<String, Appearance>,
+    labels: Option<&Value>,
+    palette: Option<&Value>,
+    custom: Option<&Value>,
+) {
+    for (key, label) in labels.and_then(Value::as_object).into_iter().flatten() {
+        if let Some(label) = label.as_str().filter(|value| !value.trim().is_empty()) {
+            projects.entry(project_key(key)).or_default().label = Some(label.trim().to_owned());
+        }
+    }
+    for (key, choice) in palette.and_then(Value::as_object).into_iter().flatten() {
+        if let Some((color, _)) = choice
+            .as_str()
+            .and_then(|index| index.parse::<usize>().ok())
+            .and_then(|index| COLOR_PALETTE.get(index))
+        {
+            projects.entry(project_key(key)).or_default().color = Some(*color);
+        }
+    }
+    for (key, choice) in custom.and_then(Value::as_object).into_iter().flatten() {
+        if let Some(color) = choice.as_str().and_then(parse_hex) {
+            projects.entry(project_key(key)).or_default().color = Some(color);
+        }
+    }
+}
+
+impl Appearance {
+    pub(super) fn import_identity(&mut self, source: Self) {
+        if self.label.is_none() {
+            self.label = source.label;
+        }
+        if self.color.is_none() {
+            self.color = source.color;
+        }
+    }
+}
+
+fn parse_hex(text: &str) -> Option<u32> {
+    let text = text.trim().strip_prefix('#')?;
+    if text.len() != 6 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(text, 16).ok()
 }
 
 #[derive(Clone, Copy)]
@@ -107,6 +168,98 @@ pub(super) fn import_legacy(
 }
 
 impl Workspace {
+    pub(super) fn project_display_name(&self, path: &str) -> String {
+        self.settings
+            .project_appearance(&project_key(path))
+            .and_then(|look| look.label.clone())
+            .unwrap_or_else(|| project_name(path))
+    }
+
+    pub(super) fn project_accent(&self, path: &str) -> u32 {
+        self.settings
+            .project_appearance(&project_key(path))
+            .and_then(|look| look.color)
+            .unwrap_or_else(|| {
+                let name = project_name(path);
+                let hash = name.encode_utf16().fold(0_u32, |hash, unit| {
+                    hash.wrapping_mul(31).wrapping_add(u32::from(unit))
+                });
+                COLOR_PALETTE[hash as usize % (COLOR_PALETTE.len() - 1) + 1].0
+            })
+    }
+
+    pub(super) fn toggle_project_appearance(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.project_appearance.project.as_deref() == Some(path) {
+            self.project_appearance.close();
+            cx.notify();
+            return;
+        }
+        let key = project_key(path);
+        let field = self.project_display_name(path);
+        let hue = format!("#{:06x}", self.project_accent(path));
+        let name = cx.new(|cx| Input::new(field, cx));
+        let color = cx.new(|cx| Input::new(hue, cx));
+        name.update(cx, |input, _| input.enable_submit());
+        color.update(cx, |input, _| input.enable_submit());
+        let save_key = key.clone();
+        cx.subscribe(&name, move |this, input, _: &Submit, cx| {
+            this.set_project_label(&save_key, &input, cx)
+        })
+        .detach();
+        cx.subscribe(&color, move |this, input, _: &Submit, cx| {
+            this.set_project_color_from_input(&key, &input, cx)
+        })
+        .detach();
+        self.project_appearance.project = Some(path.to_owned());
+        self.project_appearance.label = Some(name);
+        self.project_appearance.color = Some(color);
+        cx.notify();
+    }
+
+    fn set_project_label(&mut self, key: &str, input: &Entity<Input>, cx: &mut Context<Self>) {
+        let label: String = input
+            .read(cx)
+            .text()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(64)
+            .collect();
+        self.update_project_appearance(
+            key,
+            |look| look.label = (!label.is_empty()).then_some(label),
+            cx,
+        );
+    }
+
+    fn set_project_color_from_input(
+        &mut self,
+        key: &str,
+        input: &Entity<Input>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(color) = parse_hex(input.read(cx).text()) else {
+            self.error = Some("Enter a six-digit color such as #459bf7.".into());
+            cx.notify();
+            return;
+        };
+        self.set_project_color(key, Some(color), cx);
+    }
+
+    fn set_project_color(&mut self, key: &str, color: Option<u32>, cx: &mut Context<Self>) {
+        self.update_project_appearance(key, |look| look.color = color, cx);
+        if let (Some(path), Some(input)) = (
+            &self.project_appearance.project,
+            &self.project_appearance.color,
+        ) {
+            let color = format!("#{:06x}", self.project_accent(path));
+            input.update(cx, |field, cx| {
+                field.replace(0..field.text().len(), &color, cx)
+            });
+        }
+    }
+
     pub(super) fn project_logo(&self, path: &str, size: f32) -> Option<Img> {
         let logo = self
             .settings
@@ -156,7 +309,12 @@ impl Workspace {
                     .items_center()
                     .gap_1()
                     .children(self.project_logo(path, 18.))
-                    .child(div().flex_1().truncate().child(project_name(path)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .child(self.project_display_name(path)),
+                    )
                     .child(
                         control("close-project-appearance")
                             .p_1()
@@ -171,6 +329,90 @@ impl Workspace {
         if busy {
             return Some(panel.child("Updating project image…"));
         }
+        let name_key = key.clone();
+        let color_key = key.clone();
+        let defaults = key.clone();
+        let selected_color = look.and_then(|look| look.color);
+        panel = panel
+            .when_some(self.project_appearance.label.clone(), |panel, input| {
+                panel.child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .bg(rgb(0x1d1d1d))
+                                .rounded_md()
+                                .px_1()
+                                .child(input.clone()),
+                        )
+                        .child(
+                            control("save-project-label")
+                                .p_1()
+                                .child("Save name")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_project_label(&name_key, &input, cx)
+                                })),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .children(COLOR_PALETTE.into_iter().enumerate().map(
+                        |(index, (color, name))| {
+                            let key = key.clone();
+                            control(("project-swatch", index))
+                                .size(px(15.))
+                                .p_0()
+                                .rounded_full()
+                                .bg(rgb(color))
+                                .aria_label(name)
+                                .when(selected_color == Some(color), |button| {
+                                    button.border_1().border_color(rgb(0xeeeeee))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_project_color(&key, Some(color), cx)
+                                }))
+                        },
+                    ))
+                    .child(control("reset-project-color").p_1().child("Auto").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.set_project_color(&defaults, None, cx)
+                        }),
+                    )),
+            )
+            .when_some(self.project_appearance.color.clone(), |panel, input| {
+                panel.child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .bg(rgb(0x1d1d1d))
+                                .rounded_md()
+                                .px_1()
+                                .child(input.clone()),
+                        )
+                        .child(
+                            control("save-project-color")
+                                .p_1()
+                                .child("Set color")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_project_color_from_input(&color_key, &input, cx)
+                                })),
+                        ),
+                )
+            });
         for (kind, has_image) in [
             (Image::Logo, logo.is_some()),
             (Image::Background, background.is_some()),

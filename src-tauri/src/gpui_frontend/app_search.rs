@@ -7,7 +7,7 @@ use tauri::Manager;
 use super::{
     control,
     input::Input,
-    navigation::{project_name, provider_name, PickSearchResult, SearchNext, SearchPrevious},
+    navigation::{provider_name, PickSearchResult, SearchNext, SearchPrevious},
     theme::rgb,
     Workspace,
 };
@@ -300,7 +300,11 @@ impl Workspace {
                     .map(|(id, cwd, title, harness)| ResultRow {
                         group: Group::Conversation,
                         title: title.clone(),
-                        subtitle: format!("{} · {}", provider_name(harness), project_name(cwd)),
+                        subtitle: format!(
+                            "{} · {}",
+                            provider_name(harness),
+                            self.project_display_name(cwd)
+                        ),
                         open: Open::Session {
                             id: id.clone(),
                             cwd: cwd.clone(),
@@ -368,7 +372,7 @@ impl Workspace {
         }
         if scope.shows(Group::Project) {
             let projects = ranked(&self.nav.projects, |path| {
-                text_rank(&project_name(path), &query)
+                text_rank(&self.project_display_name(path), &query)
                     .map(|score| score + 80)
                     .or_else(|| text_rank(path, &query))
             });
@@ -378,7 +382,7 @@ impl Workspace {
                     .take(Group::Project.limit(scope, search.quick))
                     .map(|path| ResultRow {
                         group: Group::Project,
-                        title: project_name(path),
+                        title: self.project_display_name(path),
                         subtitle: path.clone(),
                         open: Open::Project(path.clone()),
                     }),
