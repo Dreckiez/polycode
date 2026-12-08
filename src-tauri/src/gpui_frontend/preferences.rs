@@ -22,6 +22,7 @@ pub(super) struct Preferences {
     pub(super) default_models: BTreeMap<String, super::models::Choice>,
     pub(super) favorite_models: Vec<String>,
     pub(super) recent_models: Vec<super::models::Recent>,
+    pub(super) project_appearance: Option<BTreeMap<String, super::project_appearance::Appearance>>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -135,8 +136,19 @@ fn path(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
 }
 
 pub(super) fn load(app: &AppHandle) -> Result<(Preferences, bool), String> {
-    if let Some(settings) = load_file(app, "gpui-preferences.json")? {
-        return Ok((settings, false));
+    if let Some(mut settings) = load_file::<Preferences>(app, "gpui-preferences.json")? {
+        let mut imported = false;
+        if settings.project_appearance.is_none() {
+            if let Ok(legacy) = super::legacy_preferences::load(app) {
+                settings.project_appearance = Some(
+                    legacy
+                        .and_then(|legacy| legacy.project_appearance)
+                        .unwrap_or_default(),
+                );
+                imported = true;
+            }
+        }
+        return Ok((settings, imported));
     }
     let legacy = super::legacy_preferences::load(app)?;
     let imported = legacy.is_some();

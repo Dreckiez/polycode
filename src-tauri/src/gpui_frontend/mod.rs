@@ -27,6 +27,7 @@ mod pi;
 mod planning;
 mod preferences;
 mod profile_login;
+mod project_appearance;
 mod provider;
 mod questions;
 mod queue;
@@ -140,6 +141,7 @@ struct Workspace {
     turn_edits: HashMap<String, edit_turn::Edit>,
     provider_switches: BTreeMap<String, handoff::Pending>,
     turn_action: Option<turn_actions::Picker>,
+    project_appearance: project_appearance::Editor,
     mentions: mentions::State,
     plan_review: Option<planning::Review>,
     attachment_tasks: HashMap<String, usize>,
@@ -204,6 +206,7 @@ impl Workspace {
             turn_edits: HashMap::new(),
             provider_switches: BTreeMap::new(),
             turn_action: None,
+            project_appearance: project_appearance::Editor::default(),
             mentions: mentions::State::default(),
             plan_review: None,
             attachment_tasks: HashMap::new(),
@@ -354,6 +357,7 @@ impl Workspace {
 
     fn open_project(&mut self, project: String, selected: Option<String>, cx: &mut Context<Self>) {
         self.source_control.close_branch_menu();
+        self.project_appearance.close();
         self.mentions.close();
         self.editor_search = None;
         self.file_tab_menu = None;
@@ -579,12 +583,14 @@ impl Workspace {
 
     fn empty_transcript(&self, cx: &mut Context<Self>) -> Div {
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
             .gap_2()
+            .children(self.project_background_layer(&self.project, true))
             .child(div().text_lg().child("PolyCode"))
             .child(
                 control("empty-new-session")
@@ -617,6 +623,14 @@ impl Workspace {
                 }
             });
         let viewed = self.requested_session.as_deref() == Some(id);
+        let empty = !self.turns.contains_key(id)
+            && session
+                .as_ref()
+                .and_then(|session| session.blocks.as_array())
+                .is_some_and(Vec::is_empty);
+        let background = session
+            .as_ref()
+            .and_then(|session| self.project_background_layer(&session.cwd, empty));
         let mut view = div()
             .size_full()
             .relative()
@@ -624,7 +638,7 @@ impl Workspace {
             .flex_col()
             .min_h_0()
             .min_w_0()
-            .children(self.settings.appearance().background_layer(false))
+            .children(background)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -871,7 +885,6 @@ impl Render for Workspace {
             .text_color(rgb(0xebebeb))
             .flex()
             .relative()
-            .children(self.settings.appearance().background_layer(true))
             .on_mouse_move(
                 cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
                     this.move_sash(event, cx);
@@ -976,6 +989,10 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &Back, window, cx| {
+                if this.project_appearance.close() || this.nav.close_project_menu() {
+                    cx.notify();
+                    return;
+                }
                 if this.dismiss_diff_comment() {
                     cx.notify();
                     return;

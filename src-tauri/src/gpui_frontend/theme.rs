@@ -40,17 +40,19 @@ impl Default for Appearance {
 }
 
 impl Appearance {
-    pub(super) fn background_layer(&self, whole_window: bool) -> Option<Img> {
+    pub(super) fn background_layer(&self, empty: bool) -> Option<Img> {
         let path = self.background.as_ref()?;
-        (self.whole_window == whole_window).then(|| {
-            img(PathBuf::from(path))
-                .absolute()
-                .inset_0()
-                .size_full()
-                .object_fit(ObjectFit::Cover)
-                .opacity(f32::from(self.background_opacity.min(100)) / 100.)
-        })
+        (self.whole_window || empty).then(|| background_image(path, self.background_opacity))
     }
+}
+
+pub(super) fn background_image(path: &str, opacity: u8) -> Img {
+    img(PathBuf::from(path))
+        .absolute()
+        .inset_0()
+        .size_full()
+        .object_fit(ObjectFit::Cover)
+        .opacity(f32::from(opacity.min(100)) / 100.)
 }
 
 #[derive(Deserialize)]

@@ -83,6 +83,13 @@ impl Settings {
         &self.preferences.appearance
     }
 
+    pub(super) fn project_appearance(
+        &self,
+        key: &str,
+    ) -> Option<&super::project_appearance::Appearance> {
+        self.preferences.project_appearance.as_ref()?.get(key)
+    }
+
     pub(super) fn general(&self) -> &preferences::General {
         &self.preferences.general
     }
@@ -200,6 +207,24 @@ impl Workspace {
     ) {
         update(&mut self.settings.preferences.general.session_filters);
         self.reset_session_page();
+        self.save_preferences(cx);
+        cx.notify();
+    }
+
+    pub(super) fn update_project_appearance(
+        &mut self,
+        key: &str,
+        change: impl FnOnce(&mut super::project_appearance::Appearance),
+        cx: &mut Context<Self>,
+    ) {
+        let item = self
+            .settings
+            .preferences
+            .project_appearance
+            .get_or_insert_with(Default::default)
+            .entry(key.to_owned())
+            .or_default();
+        change(item);
         self.save_preferences(cx);
         cx.notify();
     }

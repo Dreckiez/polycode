@@ -691,6 +691,10 @@ impl Navigation {
         self.session_filters_open = false;
     }
 
+    pub(super) fn close_project_menu(&mut self) -> bool {
+        std::mem::take(&mut self.project_menu)
+    }
+
     pub(super) fn clear_project_session_controls(&mut self) {
         self.close_folder_controls();
         self.session_filter = None;
@@ -1422,6 +1426,7 @@ impl Workspace {
                         .items_center()
                         .gap_2()
                         .bg(rgb(0x202020))
+                        .children(self.project_logo(&self.project, 17.))
                         .child(
                             div()
                                 .flex_1()
@@ -1432,12 +1437,16 @@ impl Workspace {
                         .child("⌄")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.nav.project_menu = !this.nav.project_menu;
+                            if !this.nav.project_menu {
+                                this.project_appearance.close();
+                            }
                             cx.notify();
                         })),
                 ),
             )
             .when(self.nav.project_menu, |view| {
                 view.child(self.project_menu(cx))
+                    .children(self.project_appearance_view(cx))
             })
             .child(
                 div()
@@ -1587,13 +1596,36 @@ impl Workspace {
                     .cloned()
                     .enumerate()
                     .map(|(index, path)| {
-                        control(("project", index))
-                            .w_full()
-                            .truncate()
-                            .child(project_name(&path))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_project(path.clone(), None, cx)
-                            }))
+                        let open = path.clone();
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                control(("project", index))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .children(self.project_logo(&path, 15.))
+                                    .child(div().truncate().child(project_name(&path)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_project(open.clone(), None, cx)
+                                    })),
+                            )
+                            .when(path != "~", |row| {
+                                row.child(
+                                    control(("project-appearance", index))
+                                        .p_1()
+                                        .aria_label("Project appearance")
+                                        .child("⋯")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.project_appearance.toggle(&path);
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                     }),
             )
             .child(

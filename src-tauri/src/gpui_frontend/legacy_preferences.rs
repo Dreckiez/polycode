@@ -39,6 +39,8 @@ const KEYS: &[&str] = &[
     "polycode.chatBackgroundPath",
     "polycode.chatBackgroundOpacity",
     "polycode.chatBackgroundScope",
+    "polycode:tab-group:logos",
+    "polycode:project-chat-backgrounds",
 ];
 
 type Items = BTreeMap<&'static str, String>;
@@ -255,6 +257,11 @@ fn convert(items: &Items) -> Preferences {
     if let Some(opacity) = percent("polycode.chatBackgroundOpacity") {
         appearance.background_opacity = opacity.clamp(5., 100.) as u8;
     }
+    result.project_appearance = Some(super::project_appearance::import_legacy(
+        json("polycode:tab-group:logos").as_ref(),
+        json("polycode:project-chat-backgrounds").as_ref(),
+        appearance,
+    ));
     if let Some(profiles) = json("polycode.providerAccounts.v1") {
         for (provider, accounts) in profiles.as_object().into_iter().flatten() {
             if !Provider::parse(provider).is_some_and(Provider::has_profiles) {

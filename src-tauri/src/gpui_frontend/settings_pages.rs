@@ -100,7 +100,7 @@ impl Workspace {
                     |settings, value| settings.background_opacity = value as u8,
                     cx,
                 ))
-                .child(setting("Show background across window", "").child(
+                .child(setting("Show background in all sessions", "").child(
                     toggle("background-scope", settings.whole_window).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.change_appearance(cx, |settings| {
