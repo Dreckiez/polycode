@@ -22,8 +22,8 @@ pub(super) enum Diff {
 pub(super) struct Comparison {
     pub(super) path: String,
     pub(super) staged: bool,
-    revision: Option<String>,
-    contents: Option<GitFileDiff>,
+    pub(super) revision: Option<String>,
+    pub(super) contents: Option<GitFileDiff>,
     cancelled: Arc<AtomicBool>,
     original_syntax: Vec<Span>,
     current_syntax: Vec<Span>,
@@ -456,6 +456,21 @@ impl Workspace {
                                         }
                                     }),
                             ),
+                    )
+                    .when(
+                        diff.contents
+                            .as_ref()
+                            .is_some_and(|diff| !diff.binary && !diff.too_large),
+                        |bar| {
+                            bar.child(
+                                control("open-unified-view")
+                                    .p_1()
+                                    .child("Unified view")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_comparison_review(cx)
+                                    })),
+                            )
+                        },
                     )
                     .child(
                         control("close-change")

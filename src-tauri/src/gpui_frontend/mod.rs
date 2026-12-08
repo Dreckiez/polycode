@@ -164,6 +164,7 @@ struct Workspace {
     changes: HashMap<String, crate::fs::GitDiffIndex>,
     source_control: source_control::SourceControl,
     current_diff: Option<changes::Diff>,
+    editor_comment: Option<diff_review::EditorComment>,
     session_reviews: HashMap<String, session_review::ReviewState>,
     settings_open: bool,
     settings: settings::Settings,
@@ -229,6 +230,7 @@ impl Workspace {
             changes: HashMap::new(),
             source_control: source_control::SourceControl::default(),
             current_diff: None,
+            editor_comment: None,
             session_reviews: HashMap::new(),
             settings_open: false,
             settings: settings::Settings::default(),
@@ -360,6 +362,7 @@ impl Workspace {
             return;
         }
         self.source_control.close_branch_menu();
+        self.editor_comment = None;
         self.project_appearance.close();
         self.mentions.close();
         self.editor_search = None;

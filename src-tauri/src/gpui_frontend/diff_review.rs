@@ -79,6 +79,12 @@ struct Comment {
     input: Entity<Input>,
 }
 
+pub(super) struct EditorComment {
+    editor: gpui::EntityId,
+    group: Option<String>,
+    comment: Comment,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 enum Row {
     Header(usize),
@@ -297,6 +303,35 @@ impl Workspace {
         );
     }
 
+    pub(super) fn open_comparison_review(&mut self, cx: &mut Context<Self>) {
+        let Some(Diff::Comparison(comparison)) = self.current_diff.as_ref() else {
+            return;
+        };
+        let Some(diff) = comparison
+            .contents
+            .as_ref()
+            .filter(|diff| !diff.binary && !diff.too_large)
+        else {
+            return;
+        };
+        let source = comparison
+            .revision
+            .clone()
+            .map_or(Source::WorkingTree, Source::Commit);
+        let staged = comparison.staged;
+        let info = GitChangedFile {
+            path: diff.path.clone(),
+            relative: diff.relative.clone(),
+            status: diff.status.clone(),
+            additions: 0,
+            deletions: 0,
+            staged,
+            unstaged: !staged,
+        };
+        let selected = Some((info.relative.clone(), staged));
+        self.open_review(source, vec![File::new(info, staged)], selected, cx);
+    }
+
     pub(super) fn open_session_review(
         &mut self,
         id: String,
@@ -480,30 +515,104 @@ impl Workspace {
             _ => (' ', &contents.diff.current),
         };
         let quoted_line = format!("> {marker}{}", &text[line.bytes.clone()]);
-        let input = cx.new(|cx| Input::new(String::new(), cx));
-        cx.observe(&input, |_, _, cx| cx.notify()).detach();
-        input.read(cx).focus_handle().focus(window, cx);
-        review.comment = Some(Comment {
-            location,
-            quoted_line,
-            deleted,
-            input,
-        });
+        review.comment = Some(Comment::new(location, quoted_line, deleted, window, cx));
         cx.notify();
+    }
+
+    pub(super) fn comment_on_editor_change(
+        &mut self,
+        path: &str,
+        group: Option<String>,
+        editor: Entity<Input>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.project.clone();
+        let absolute = fs::expand_home(path);
+        let Ok(relative) = absolute.strip_prefix(fs::expand_home(&project)) else {
+            self.error = Some("The file is outside the active Git project".into());
+            cx.notify();
+            return;
+        };
+        let relative = fs::path_to_js(relative);
+        let field = editor.read(cx);
+        let revision = field.revision();
+        let current = field.text().to_owned();
+        let selected = field.cursor();
+        let line = current.as_bytes()[..selected]
+            .iter()
+            .filter(|byte| **byte == b'\n')
+            .count();
+        let cwd = project.clone();
+        let work = cx.background_executor().spawn(async move {
+            let diff = tauri::async_runtime::block_on(fs::git_file_diff(cwd, relative, false))?;
+            if diff.binary || diff.too_large {
+                return Err("This file cannot be displayed as a text diff".into());
+            }
+            editor_diff_line(&diff, &current, line)
+                .ok_or_else(|| "No change at the current editor line".to_owned())
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = work.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                let current = this.project == project
+                    && this.current_diff.is_none()
+                    && this.active_editor().is_some_and(|active| active == editor)
+                    && editor.read(cx).revision() == revision
+                    && editor.read(cx).cursor() == selected;
+                if !current {
+                    return;
+                }
+                match result {
+                    Ok((location, quote, deleted)) => {
+                        this.editor_comment = Some(EditorComment {
+                            editor: editor.entity_id(),
+                            group,
+                            comment: Comment::new(location, quote, deleted, window, cx),
+                        });
+                    }
+                    Err(error) => this.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn editor_comment_view(
+        &self,
+        editor: &Entity<Input>,
+        group: Option<&str>,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let selected = self.editor_comment.as_ref()?;
+        (selected.editor == editor.entity_id() && selected.group.as_deref() == group)
+            .then(|| selected.comment.view(cx))
     }
 
     pub(super) fn dismiss_diff_comment(&mut self) -> bool {
         match self.current_diff.as_mut() {
             Some(Diff::Review(review)) => review.comment.take().is_some(),
-            _ => false,
+            _ => self.editor_comment.take().is_some(),
         }
     }
 
     fn add_diff_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Diff::Review(review)) = self.current_diff.as_mut() else {
-            return;
+        let (comment, target) = match self.current_diff.as_ref() {
+            Some(Diff::Review(review)) => {
+                let target = if let Source::Session { id, .. } = &review.source {
+                    Some(id.clone())
+                } else {
+                    self.requested_session.clone()
+                };
+                (review.comment.as_ref(), target)
+            }
+            _ => (
+                self.editor_comment.as_ref().map(|item| &item.comment),
+                self.requested_session.clone(),
+            ),
         };
-        let Some(comment) = review.comment.as_ref() else {
+        let Some(comment) = comment else {
             return;
         };
         let text = comment.input.read(cx).text().trim();
@@ -520,13 +629,12 @@ impl Workspace {
             "Diff comment on `{location}`{suffix}:\n\n{}\n\n{text}",
             comment.quoted_line
         );
-        let target = if let Source::Session { id, .. } = &review.source {
-            Some(id.clone())
-        } else {
-            self.requested_session.clone()
-        };
         let id = target.unwrap_or_else(|| self.create_session());
-        self.open_session(id.clone(), cx);
+        self.editor_comment = None;
+        if self.current_diff.is_some() || self.requested_session.as_deref() != Some(&id) {
+            self.open_session_in_project(id.clone(), true, cx);
+        }
+        self.focus_pane(&id, cx);
         let input = self.pane_input(&id, cx);
         input.update(cx, |input, cx| {
             let end = input.text().len();
@@ -543,6 +651,24 @@ impl Workspace {
 }
 
 impl Comment {
+    fn new(
+        location: String,
+        quoted_line: String,
+        deleted: bool,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Self {
+        let input = cx.new(|cx| Input::new(String::new(), cx));
+        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        input.read(cx).focus_handle().focus(window, cx);
+        Self {
+            location,
+            quoted_line,
+            deleted,
+            input,
+        }
+    }
+
     fn view(&self, cx: &Context<Workspace>) -> Div {
         let ready = !self.input.read(cx).text().trim().is_empty();
         div()
@@ -591,6 +717,35 @@ impl Comment {
                     }),
             )
     }
+}
+
+fn editor_diff_line(
+    diff: &GitFileDiff,
+    current: &str,
+    selected: usize,
+) -> Option<(String, String, bool)> {
+    let lines = diff_lines(&diff.original, current);
+    if let Some(line) = lines
+        .iter()
+        .find(|line| line.after == Some(selected) && line.before.is_none())
+    {
+        return Some((
+            format!("{}:{}", diff.relative, selected + 1),
+            format!("> +{}", &current[line.bytes.clone()]),
+            false,
+        ));
+    }
+    let after = lines
+        .iter()
+        .position(|line| line.after == Some(selected))
+        .unwrap_or(lines.len());
+    let candidate = after.checked_sub(1).and_then(|index| lines.get(index))?;
+    let before = candidate.before.filter(|_| candidate.after.is_none())?;
+    Some((
+        format!("{}:{}", diff.relative, before + 1),
+        format!("> -{}", &diff.original[candidate.bytes.clone()]),
+        true,
+    ))
 }
 
 fn file_header(file: &File, index: usize, working: bool, workspace: &WeakEntity<Workspace>) -> Div {

@@ -1438,6 +1438,25 @@ impl Workspace {
                                     this.editor_hunk(false, cx);
                                 })),
                         )
+                        .when_some(editor.clone(), |row, editor| {
+                            let path = tab.path.clone();
+                            let group = group.map(str::to_owned);
+                            row.child(
+                                control("comment-editor-hunk")
+                                    .p_1()
+                                    .child("Comment on change")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.focus_editor_group(group.as_deref(), cx);
+                                        this.comment_on_editor_change(
+                                            &path,
+                                            group.clone(),
+                                            editor.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
                         .when(
                             editor
                                 .as_ref()
@@ -1457,6 +1476,7 @@ impl Workspace {
                 )
             })
             .when_some(editor, |pane, editor| {
+                let pane = pane.children(self.editor_comment_view(&editor, group, cx));
                 let problems = editor.read(cx).diagnostics();
                 let count = problems.len();
                 let cursor = editor.read(cx).cursor();
