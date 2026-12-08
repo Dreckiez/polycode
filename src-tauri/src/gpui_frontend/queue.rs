@@ -40,7 +40,8 @@ impl Workspace {
     }
 
     pub(super) fn dispatch_queue(&mut self, session: &str, cx: &mut Context<Self>) {
-        if self.turns.contains_key(session)
+        if self.closing_window
+            || self.turns.contains_key(session)
             || self.saving_sessions.contains(session)
             || !self.session_cache.contains_key(session)
         {

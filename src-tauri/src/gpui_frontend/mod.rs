@@ -49,6 +49,7 @@ mod transcript_outline;
 mod turn_actions;
 mod updates;
 mod usage;
+mod window_close;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -101,6 +102,14 @@ pub(crate) fn run() -> Result<(), String> {
                 });
                 let focus = workspace.read(cx).focus.clone();
                 focus.focus(window, cx);
+                let close = workspace.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    close
+                        .update(cx, |workspace, cx| {
+                            workspace.request_close_window(window, cx)
+                        })
+                        .is_err()
+                });
                 workspace
             },
         );
@@ -131,6 +140,7 @@ struct Workspace {
     sash_drag: Option<panes::SashDrag>,
     pane_bounds: Rc<RefCell<HashMap<String, gpui::Bounds<gpui::Pixels>>>>,
     layout_ready: bool,
+    closing_window: bool,
     layout_save: Option<Task<()>>,
     layout_revision: Arc<AtomicU64>,
     rich_text: rich_text::Cache,
@@ -197,6 +207,7 @@ impl Workspace {
             sash_drag: None,
             pane_bounds: Rc::default(),
             layout_ready: false,
+            closing_window: false,
             layout_save: None,
             layout_revision: Arc::new(AtomicU64::new(0)),
             rich_text: rich_text::Cache::default(),

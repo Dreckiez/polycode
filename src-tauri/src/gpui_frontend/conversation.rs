@@ -72,6 +72,11 @@ pub(super) enum ComposerOptions {
 }
 
 impl ActiveTurn {
+    pub(super) fn interrupt(&mut self) {
+        self.interrupted = true;
+        self.process.stop();
+    }
+
     pub(super) fn needs_input(&self) -> bool {
         !self.approvals.is_empty() || !self.questions.is_empty()
     }
@@ -452,6 +457,9 @@ impl Workspace {
         prompt: &Prompt,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.closing_window {
+            return false;
+        }
         if self.recoveries.contains_key(id) {
             self.error = Some(
                 "Restore or discard the interrupted conversation before sending another prompt."
@@ -1104,8 +1112,7 @@ impl Workspace {
                     .child(control("stop-turn").child("Stop").on_click(cx.listener(
                         move |this, _, _, cx| {
                             if let Some(turn) = this.turns.get_mut(&session_id) {
-                                turn.interrupted = true;
-                                turn.process.stop();
+                                turn.interrupt();
                                 cx.notify();
                             }
                         },
