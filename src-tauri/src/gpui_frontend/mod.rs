@@ -44,6 +44,7 @@ mod syntax;
 mod tasks;
 mod terminal;
 mod theme;
+mod transcript_outline;
 mod turn_actions;
 mod updates;
 mod usage;
@@ -55,8 +56,8 @@ use std::sync::{atomic::AtomicU64, Arc};
 
 use gpui::{
     div, list, prelude::*, px, size, App, Application, Bounds, Context, Div, ElementId, Entity,
-    FocusHandle, FollowMode, ListAlignment, ListState, MouseButton, PathPromptOptions, Role,
-    Stateful, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    FocusHandle, MouseButton, PathPromptOptions, Role, Stateful, Task, TitlebarOptions, Window,
+    WindowBounds, WindowOptions,
 };
 use tauri::{AppHandle, Manager};
 use theme::rgb;
@@ -123,7 +124,7 @@ struct Workspace {
     composer: Entity<Input>,
     composer_options: Option<conversation::ComposerOptions>,
     session_cache: HashMap<String, Rc<SessionRecord>>,
-    transcript_lists: HashMap<String, ListState>,
+    transcript_lists: HashMap<String, transcript_outline::Viewport>,
     loading_sessions: HashSet<String>,
     missing_sessions: HashSet<String>,
     sash_drag: Option<panes::SashDrag>,
@@ -706,14 +707,11 @@ impl Workspace {
             .map_or(committed, |turn| turn.visible_history_length(committed));
         let count = committed + live.len();
         let composer = self.composer_view(&session, cx);
-        let state = self
+        let viewport = self
             .transcript_lists
             .entry(layout_id.clone())
-            .or_insert_with(|| {
-                let state = ListState::new(count, ListAlignment::Top, px(800.));
-                state.set_follow_mode(FollowMode::Tail);
-                state
-            });
+            .or_insert_with(|| transcript_outline::Viewport::new(count));
+        let state = viewport.list.clone();
         let previous = state.item_count();
         if count > previous {
             state.splice(previous..previous, count - previous);
@@ -729,6 +727,7 @@ impl Workspace {
             }
         }
 
+        let transcript_navigation = viewport.navigation(&session, committed, &live, cx);
         let cache = self.rich_text.clone();
         let bubbles = self.settings.general().chat_bubbles;
         let notes_enabled = self.settings.general().notes_enabled;
@@ -739,7 +738,7 @@ impl Workspace {
             .as_ref()
             .unwrap_or(&session.cwd)
             .clone();
-        let transcript = list(state.clone(), move |index, _, _| {
+        let transcript = list(state, move |index, _, _| {
             let key = format!("{layout_id}-{index}");
             let block = if index < committed {
                 session.blocks.get(index)
@@ -750,6 +749,7 @@ impl Workspace {
                 return div()
                     .w_full()
                     .px_4()
+                    .pr(px(30.))
                     .py_1()
                     .when(bubbles && block["role"] == "user", |row| {
                         row.flex().justify_end().pl(px(48.))
@@ -833,7 +833,17 @@ impl Workspace {
             div().h_0().into_any_element()
         });
         view = view
-            .child(transcript.flex_1().min_h_0())
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(transcript.flex_1().min_h_0())
+                    .children(transcript_navigation),
+            )
             .child(div().w_full().px_3().pb_3().child(composer));
         view
     }
